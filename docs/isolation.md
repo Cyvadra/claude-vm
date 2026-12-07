@@ -22,7 +22,7 @@
 | shell 歷史 | `~/.bash_history` 等 | 會 | **不會** |
 | system prompt 內的 cwd／git／CLAUDE.md | 當次工作目錄 | 看掛載 | 看掛載 |
 | 出口 IP、時區 | 網關設定 | 看設定 | 看設定 |
-| commit 作者 | `~/.gitconfig` | 每台一份 | 每台一份 |
+| commit 作者 | `~/.gitconfig` | 每台一份，沿用宿主 `git config` | 每台一份，沿用宿主 `git config` |
 
 兩個關鍵事實：
 
@@ -39,7 +39,7 @@
 | per-VM `machine-id` | `lib/render.py: derive_uuid()` + cloud-init | 每台取自各自的 SMBIOS UUID，不共用 |
 | per-VM hostname | `config.yaml: hostname` | `claude-vm` / `claude-vm-2`，不含人名 |
 | 客體使用者固定 `claude` | `guest.user` | 路徑是 `/home/claude`，不洩漏真實帳號名 |
-| per-VM git 身分 | `render.py: vm_values()` | `<vm>@claude-vm.local`，不吃宿主 `user.email` |
+| git 身分 | `render.py: detect_git_identity()` | 沿用宿主 `git config --global`；宿主未設定時才退回 `<vm>@claude-vm.local`（2026-12-07 由 per-VM 改回） |
 | per-VM SSH 管理金鑰 | `.state/keys/<vm>` → `/etc/ssh/authorized_keys.d/` | 每台一把管理金鑰；`guest.ssh_keys: scan` 時另注入宿主 `~/.ssh/*.pub`。放 `/etc` 是因為 `~/.ssh` 可能被共用掛載覆蓋 |
 | per-VM 工作目錄 | `mounts` | `~/workspace` 與 `~/workspace-2` 各自獨立 |
 | per-VM 時區與出口 | `vms[].timezone` / `upstream` | 出口 IP 不同 |

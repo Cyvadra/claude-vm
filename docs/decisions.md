@@ -131,7 +131,7 @@
 
 **可以共用**：`/usr/local/go`、`~/.nvm`、`~/programs`、`~/.kube`、`~/.docker`。前三項是工具鏈，沒有身分；後兩項是憑證，屬於已知的取捨（見下）。快取（`GOMODCACHE`/`GOCACHE`/npm）已改為各 VM 本地（D13）。
 
-**每台獨立**：git 身分（`<name>@claude-vm.local`，不沿用宿主）、工作目錄。宿主的 `~/.ssh` 預設共用（D15），SSH 身分因此不再是每台獨立的。
+**每台獨立**：工作目錄。宿主的 `~/.ssh` 預設共用（D15），SSH 身分因此不再是每台獨立的。git 身分自 D17（2026-12-07）起改回沿用宿主 `git config --global`。
 
 **仍然共用的身分向量**：`~/.kube`、`~/.docker`。`~/workspace` 已改為 per-VM；上游與出口每台獨立（D11）。這些是明示的取捨，不是遺漏。
 
@@ -255,3 +255,19 @@ iifname "<bridge>" ip saddr != @vm_src drop
 第 3 項的宿主基準值必須**繞過宿主自身的代理設定**取得，否則量到的是節點 IP。
 實測 `api.ipify.org` 在宿主直連時不可達，因此改為多端點輪替
 （`api.ipify.org` → `ipv4.icanhazip.com` → `ifconfig.me/ip`）。
+
+## D17　git 身分改回沿用宿主（2026-12-07 改動）
+
+**背景**：D11 多 VM 改版時，把客體 git 身分從宿主 `git config` 改成 per-VM 的
+`<name>` / `<name>@claude-vm.local`。實際使用時 `user.name` 直接等於 VM 名稱
+（例如 `claude-vm-us-latest`），commit 看起來像代理節點署名；使用者要求改回自己的身分。
+
+**選擇**：`render.py` 恢復 `detect_git_identity()`，渲染時讀宿主
+`git config --global user.name` / `user.email`；宿主未設定時才退回
+`<name>` / `<name>@claude-vm.local`。
+
+**代價**：commit 作者會帶出宿主可識別身分，與 D12 原本「不洩漏宿主」的目標相反。
+這是使用者明示的取捨。`~/.claude`、`~/.ssh` 等其餘隔離機制不變。
+
+**既有 VM**：`/etc/claude-vm/gitconfig` 是 cloud-init 首次開機寫入的，不會自動更新；
+需手動覆蓋，或更新該檔後再跑 `bin/claude-vm reset --scrub-git`。新渲染的 VM 直接生效。

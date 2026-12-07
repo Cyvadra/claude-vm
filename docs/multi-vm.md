@@ -9,7 +9,8 @@
 一個 clone 管理 N 台 VM。
 
 - 共用：libvirt 網路、`virbr-approx`、單一 nft 表、fwmark 與路由表、mihomo 二進位、系統使用者 `approx-gw`
-- 每台獨立：domain、磁碟、cloud-init seed、資源量、hostname、MAC、靜態 IP、**網關實例與上游代理**、**時區**、SSH 金鑰、git 身分、工作目錄
+- 每台獨立：domain、磁碟、cloud-init seed、資源量、hostname、MAC、靜態 IP、**網關實例與上游代理**、**時區**、SSH 金鑰、工作目錄
+- git 身分沿用宿主 `git config --global`（D17）
 
 ## 非目標
 
@@ -143,10 +144,8 @@ vms:
 | 項目 | 原狀 | 改為 |
 |---|---|---|
 | `~/.config/gh` | 掛載 | 不掛載。要用就進 VM 自己 `gh auth login` |
-| git 身分 | 從宿主 `git config` 讀取寫入 | 每台生成 `<name>` / `<name>@claude-vm.local`，不帶任何宿主資訊 |
+| git 身分 | 從宿主 `git config` 讀取寫入 | 每台生成 `<name>` / `<name>@claude-vm.local`，不帶任何宿主資訊。**2026-12-07 改回沿用宿主**（D17），`detect_git_identity()` 已恢復 |
 | `~/.kube`、`~/.docker` | 掛載 | **維持共用**（D12）：屬於已知的憑證取捨 |
-
-`detect_git_identity()` 從 `render.py` 移除。
 
 > `~/.ssh` 後來依使用者要求在 D15（2026-11-04）改回整份共用：VM 要直接連
 > 既有伺服器，逐台重新產生金鑰不現實。代價是 SSH 身分不再獨立。
@@ -286,7 +285,7 @@ approx-gateway@.service         樣板單元，實例名 = VM 名
 改版時，現役 `claude-vm` 受到三處變更影響：
 
 1. **移除 `~/.ssh`、`~/.config/gh` 掛載** → domain XML 的 filesystem 數量變少，必須 redefine 並重啟
-2. **git 身分改為 per-VM** → 客體內 `.gitconfig` 需重寫
+2. ~~**git 身分改為 per-VM**~~ → D17（2026-12-07）已改回沿用宿主；當時的客體仍可手動重寫 `.gitconfig`
 3. **靜態 IP** → config 填現值 `10.66.0.107`，避免 DHCP 重新協商
 
 所以遷移就是一次重啟。順序：`render` → `gateway claude-vm` → `vm claude-vm --redefine` → `start`。約 30 秒停機。

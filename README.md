@@ -16,7 +16,7 @@
 | 宿主目錄直接掛載 | virtiofs，工具鏈共用；建置快取留在各 VM 本地 |
 | VM 可訪問宿主資料庫 | nftables DNAT + `route_localnet` |
 | VM 不需被反向訪問 | 純 NAT 出向，無進向 port-forward |
-| 每台 VM 身分獨立 | `~/.claude`、git 身分不共用；`~/.ssh` 依設定共用（D15） |
+| 每台 VM 身分獨立 | `~/.claude` 不共用；git 身分沿用宿主（D17）；`~/.ssh` 依設定共用（D15） |
 
 ## 架構
 
@@ -102,7 +102,7 @@ ssh -i .state/keys/<name> -o UserKnownHostsFile=.state/keys/<name>.known_hosts c
 
 ## 身分邊界
 
-每台 VM 的 `machineID`、`userID`、`/etc/machine-id`、hostname、MAC、SSH host key、時區都不同。這些不是靠設定保證，是靠**不共用**：`~/.claude` 與 git 身分都在各自磁碟上；時區由 `vms[].timezone` 逐台指定。`~/.ssh` 現在預設共用宿主目錄（D15），因此 **SSH 身分不是獨立的**——這是為了讓客體直接連既有伺服器而做的明示取捨。
+每台 VM 的 `machineID`、`userID`、`/etc/machine-id`、hostname、MAC、SSH host key、時區都不同。這些不是靠設定保證，是靠**不共用**：`~/.claude` 在各自磁碟上（git 身分自 D17 起沿用宿主）；時區由 `vms[].timezone` 逐台指定。`~/.ssh` 現在預設共用宿主目錄（D15），因此 **SSH 身分不是獨立的**——這是為了讓客體直接連既有伺服器而做的明示取捨。
 
 `lib/render.py` 的 `DENY_MOUNTS` 會拒絕把下列路徑掛進 VM（含其祖先目錄）：
 

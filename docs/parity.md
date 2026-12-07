@@ -11,7 +11,7 @@
 | Go 環境設定 | 部署時讀宿主 `go env`，8 個鍵寫入客體 `~/.config/go/env`（含 `GOPROXY` 鏡像） |
 | Node / nvm | `~/.nvm` 共享，`node -v` 兩邊一致 |
 | npm registry | 部署時讀宿主 `npm config get registry`，寫入客體 `~/.npmrc` |
-| git 身分 | **不沿用宿主**：每台生成 `<name>` / `<name>@claude-vm.local` |
+| git 身分 | 沿用宿主 `git config --global`；宿主未設定時退回 `<name>` / `<name>@claude-vm.local`（D17） |
 | 資料庫連線 | 客體內 `127.0.0.1:<port>` 經 nftables DNAT 到閘道，設定檔不需修改 |
 | conda 設定 | 部署時讀宿主 `~/.condarc`（清華鏡像），寫入客體 |
 | SSH 金鑰 | **不共用**。宿主用 `.state/keys/<name>` 管理；客體首次開機自產 GitHub 金鑰 |

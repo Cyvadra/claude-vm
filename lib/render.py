@@ -417,6 +417,23 @@ def detect_npm_registry(home: Path) -> str:
     return ""
 
 
+def detect_git_identity(home: Path) -> dict[str, str]:
+    """讀取宿主的 git 身分，讓客體能直接 commit。"""
+    out = {}
+    for key, cfg in (("name", "user.name"), ("email", "user.email")):
+        try:
+            proc = subprocess.run(["git", "config", "--global", cfg],
+                                  capture_output=True, text=True, timeout=10, check=False,
+                                  env={**os.environ, "HOME": str(home)})
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return {}
+        val = proc.stdout.strip()
+        if proc.returncode != 0 or not val:
+            return {}
+        out[key] = val
+    return out
+
+
 def ensure_host_key(name: str) -> str:
     """宿主→客體的專用管理金鑰，放在 .state/keys，不依賴宿主 ~/.ssh。"""
     KEYS.mkdir(parents=True, exist_ok=True)
@@ -654,7 +671,10 @@ def vm_values(cfg: dict, vm: dict) -> dict[str, str]:
     condarc = detect_condarc()
     name = vm["name"]
 
-    git_name, git_email = name, f"{name}@claude-vm.local"
+    # git 身分沿用宿主 `git config --global`；宿主沒設定時才退回 per-VM 名稱。
+    git_identity = detect_git_identity(home_host)
+    git_name = git_identity.get("name") or name
+    git_email = git_identity.get("email") or f"{name}@claude-vm.local"
 
     # 管理金鑰永遠注入；guest.ssh_keys=scan 時再把宿主 ~/.ssh/*.pub 一併注入。
     # 這些金鑰寫到 /etc/ssh/authorized_keys.d，而不是 ~/.ssh/authorized_keys：

@@ -81,7 +81,7 @@ write_files:
     content: |
 @@GO_ENV_FILE@@
 
-  # git 身分：每台 VM 一份，刻意不沿用宿主，避免 commit 帶出可識別身分
+  # git 身分：沿用宿主 `git config --global`（宿主未設定時才退回 per-VM 名稱）
   - path: /etc/claude-vm/gitconfig
     permissions: '0644'
     content: |
