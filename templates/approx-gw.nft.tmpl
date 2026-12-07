@@ -3,8 +3,8 @@
 #
 # 多台 VM 共用一張表、一組 fwmark 與路由表。
 # 分派靠 `ip saddr`：每台 VM 一個靜態 IP，規則指向各自的網關埠。
-# 之所以能共用 fwmark，是因為 TPROXY/REDIRECT 會把封包改寫到指定埠，
-# 核心按埠做 socket 查找，自然落到對應的 mihomo 實例。
+# REDIRECT 改寫目的地址／埠；TPROXY 不改寫目的地，而指定透明 socket 查找埠。
+# 配合共用 fwmark 與 local route，流量自然落到對應的 mihomo 實例。
 #
 # 撤除：nft delete table ip approx_gw
 
@@ -27,6 +27,14 @@ table ip approx_gw {
     set host_svc {
         type inet_service
         elements = { @@HOST_SVC@@ }
+    }
+
+    # 受管 VM 的來源位址。prerouting_nat / prerouting_tproxy 只攔截這些位址；
+    # 其餘位址的封包會直接落到 forward 與 libvirt 的 MASQUERADE，
+    # 以宿主真實公網 IP 出口。forward 鏈據此做 fail-closed 判斷。
+    set vm_src {
+        type ipv4_addr
+        elements = { @@VM_SRC@@ }
     }
 
     # ── DNS 劫持 ────────────────────────────────────────────────────
@@ -73,8 +81,9 @@ table ip approx_gw {
 
 @@QUIC_RULES@@
 
-        # 已改寫端口的流量不再進 TPROXY
-        meta l4proto { tcp, udp } th dport { @@GATEWAY_PORTS@@ } return
+        # DNS REDIRECT 已做 DNAT，不能再次送入 TPROXY。
+        # 僅端口相同不代表已改寫：公網目的地的 listener 同號 UDP 仍須代理。
+        ct status dnat meta l4proto { tcp, udp } th dport { @@GATEWAY_PORTS@@ } return
 
 @@TPROXY_RULES@@
     }
@@ -118,6 +127,19 @@ table ip approx_gw {
     # ── 轉發過濾 ────────────────────────────────────────────────────
     chain forward {
         type filter hook forward priority filter - 10; policy accept;
+
+        # fail-closed：未受管的來源位址一律不得轉發。
+        #
+        # prerouting_nat 與 prerouting_tproxy 都只匹配已登記的 `ip saddr`，
+        # 未登記的來源不會被改寫到 mihomo，而是直接走 forward → libvirt 的
+        # MASQUERADE（`-s <subnet> -i <bridge> -j ACCEPT`）→ 宿主真實公網 IP。
+        # 這條路徑沒有任何錯誤訊息，VM 內看起來一切正常。
+        #
+        # 觸發條件不需要人為惡意：vms 清單重排（derive_ip 依 index 派生）、
+        # MAC 輪換後 DHCP hostname 未匹配而落入動態池、或任何裝置接入網橋。
+        #
+        # 寧可讓它完全不通，也不要靜默洩漏。
+        iifname "@@BRIDGE@@" ip saddr != @vm_src drop
 
         # 禁止 VM 橫向移動到宿主所在區網
         iifname "@@BRIDGE@@" ip daddr @@HOST_LAN@@ drop

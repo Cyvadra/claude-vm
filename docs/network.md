@@ -57,6 +57,8 @@ nftables 內建 priority：`mangle = -150`、`dstnat = -100`。**數值小的先
 
 因此 `dns_hijack` 寫死 `priority -160`。
 
+後續 listener 埠豁免必須同時匹配 `ct status dnat`：DNS REDIRECT 已做 DNAT，應跳過 TPROXY；但原始目的 port 恰好等於任一 VM listener 的公網 UDP 仍須代理。不能只看 port，也不能只依賴設定的 gateway 地址（REDIRECT 使用入站介面的本機地址）。TPROXY 本身不改寫封包目的地址／埠。
+
 ### ② `input` 鏈的順序
 
 TPROXY 在 `prerouting` 被 `accept` 之後，封包**仍要經過 `input` 鏈**。若直接 `drop` 掉 `virbr-approx` 的輸入，透明代理會全線不通，而 `tproxy` 鏈的計數器卻在增長——很容易誤判成路由問題。
@@ -73,6 +75,28 @@ net.ipv4.conf.virbr-approx.rp_filter = 0
 
 症狀：規則、路由、監聽全部正確，但完全不通。
 
+### ④ `forward` 鏈必須 fail-closed
+
+prerouting 的兩條鏈（`prerouting_nat` 的 REDIRECT、`prerouting_tproxy` 的 TPROXY）
+都只匹配已登記的 `ip saddr`。未登記的來源位址不會被改寫到 mihomo，而是直接走
+`forward` → libvirt 的 MASQUERADE → 宿主真實公網 IP。
+
+libvirt 那一側是**整段放行**的：
+
+```
+-A LIBVIRT_FWO -s 10.66.0.0/24 -i virbr-approx -j ACCEPT
+-A LIBVIRT_PRT -s 10.66.0.0/24 ! -d 10.66.0.0/24 -j MASQUERADE
+```
+
+因此 `forward` 鏈的第一條規則必須是：
+
+```
+iifname "<bridge>" ip saddr != @vm_src drop
+```
+
+少了這條，IP 漂移（`vms` 重排、MAC 輪換後 hostname 未匹配、裝置接入網橋）就會
+變成「以宿主真實 IP 直接出口」而不是「連不上」——前者沒有任何症狀。見 D16。
+
 ## 隱蔽性：做到了什麼，沒做到什麼
 
 | 措施 | 目的 |
@@ -80,6 +104,7 @@ net.ipv4.conf.virbr-approx.rp_filter = 0
 | `redir-host` 而非 `fake-ip` | 避免客體 `dig` 得到 `198.18.x.x` 這個 Clash 家族指紋 |
 | 主動 reject QUIC | 避免 UDP 逾時造成的異常停頓；回退行為與正常網路一致 |
 | `input` 鏈預設 drop | 宿主上 80/443/888/3002/5173/25672 等服務對 VM 不可見，只暴露 `host_svc` 白名單 |
+| `forward` 鏈 fail-closed | 來源位址不在 `vm_src` 集合內的封包一律丟棄，不會以宿主真實公網 IP 靜默出口（D16） |
 | 只宣告 IPv4 | 客體無 IPv6 預設路由，無從繞道 |
 | 改寫閘道 MAC OUI | 不讓 `52:54:00` 直接暴露 QEMU |
 | 網路 domain 用 `lan` | DHCP 與反解中不出現專案名 |

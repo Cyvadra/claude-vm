@@ -103,7 +103,7 @@
 
 **選擇**：一個網段、一張 nft 表、一組 fwmark 與路由表；每台 VM 一個 mihomo 實例、一個上游、一組埠位。分派靠 nft 的 `ip saddr`。
 
-**理由**：TPROXY 與 REDIRECT 都是把封包改寫到指定埠，核心按埠做 socket 查找。只要每台實例監聽不同埠，`fwmark 0x1` 與 `table 100` 就能共用，不需要 per-instance 路由命名空間。這比「每台一個網段、一個網橋、一個網關」省掉 N 個 subnet、N 個 libvirt network、N 組 sysctl。
+**理由**：REDIRECT 以 DNAT 改寫目的地址／埠；TPROXY 則保留封包目的地址／埠，指定透明 socket 的查找埠，搭配 mark 與 local route 完成本機投遞。只要每台實例監聽不同埠，`fwmark 0x1` 與 `table 100` 就能共用，不需要 per-instance 路由命名空間。這比「每台一個網段、一個網橋、一個網關」省掉 N 個 subnet、N 個 libvirt network、N 組 sysctl。
 
 **前提**：每台 VM 需要穩定的 IP，因此用 libvirt 的 `<dhcp><host mac= ip=/>` 靜態綁定，並在 domain XML 顯式指定 MAC。
 
@@ -207,3 +207,51 @@ AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys.d/%u
    並把 `ssh /home/<user>/.ssh virtiofs defaults,_netdev,nofail,x-systemd.device-timeout=10 0 0`
    追加到 `/etc/fstab`；接著宿主 `virsh shutdown` → `bin/claude-vm vm <name> --redefine`
    → `virsh start`。
+
+## D16　forward 鏈 fail-closed：未受管來源位址一律不得轉發
+
+**背景（2026-12-06）**：`prerouting_nat` 與 `prerouting_tproxy` 都只匹配已登記的
+`ip saddr`，鏈末尾沒有兜底規則，兩個鏈的 policy 又都是 `accept`。而 libvirt 對
+**整段網段**放行並做 MASQUERADE：
+
+```
+-A LIBVIRT_FWO -s 10.66.0.0/24 -i virbr-approx -j ACCEPT
+-A LIBVIRT_PRT -s 10.66.0.0/24 ! -d 10.66.0.0/24 -j MASQUERADE
+```
+
+結果是：任何不在 `vms[]` 清單上的來源位址，封包穿過兩個 prerouting 鏈而不被改寫，
+落到 `forward`（同樣無匹配）→ `LIBVIRT_FWO` ACCEPT → POSTROUTING MASQUERADE →
+**以宿主真實公網 IP 直接出口**。整條路徑沒有任何錯誤訊息，VM 內看起來一切正常。
+
+**觸發條件不需要人為惡意**：
+
+- `vms:` 清單重排或中間插入一台——`derive_ip()` 是 `dhcp_start + index`，後續 VM 的
+  派生 IP 全部改變，而已開機的 VM 仍握著舊租約
+- `mac: random` 輪換後，DHCP 保留依賴 hostname 匹配（`dhcp_hosts()`）；hostname 未按
+  預期送進 option 12 就會從動態池取得位址
+- 任何裝置接入 `virbr-approx`
+
+**選擇**：在 `forward` 鏈加一條前置 drop，只放行 `vm_src` 集合內的來源位址。
+
+```
+set vm_src { type ipv4_addr; elements = { <各台 VM 的 ip> } }
+...
+iifname "<bridge>" ip saddr != @vm_src drop
+```
+
+**理由**：這是唯一一種「錯了完全沒有症狀」的失效模式。其餘所有問題都會以連不上、
+驗證失敗或日誌報錯的形式暴露；這一條不會。寧可讓它完全不通，也不要靜默洩漏。
+
+**不採用 `forward` chain policy drop**：`policy drop` 會連非本網橋的轉發一併影響，
+且需要把 `bypass4`、NTP、host_svc 全部逐條放行才能維持現行行為，改動面大而收益相同。
+前置 drop 只針對「來源不在清單上」這一種情況，行為其餘不變。
+
+**配套**：`verify` 增加三項檢查——
+
+1. `nft` 的 `vm_src` 元素與完整設定 VM IP 一致，且 forward 首條守衛規則、hook 與 bridge 正確（避免缺少／殘留來源或守衛被回滾）
+2. 客體實際 IPv4 等於 `VM_IP`（漂移偵測）
+3. 比對出口與宿主直連公網 IP；相同時警告可能共用 NAT 或繞過，不直接判定失敗。相同／不同 IP 都不能單獨證明代理路徑。若 `vms[].expect_exit_ip` 有設定則仍精確比對，不符失敗
+
+第 3 項的宿主基準值必須**繞過宿主自身的代理設定**取得，否則量到的是節點 IP。
+實測 `api.ipify.org` 在宿主直連時不可達，因此改為多端點輪替
+（`api.ipify.org` → `ipv4.icanhazip.com` → `ifconfig.me/ip`）。

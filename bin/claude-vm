@@ -39,13 +39,17 @@ do_render() { "$PYTHON" "$RENDER" --config "$CONFIG" "$@"; }
 
 load_global() {
   [[ -f $CONFIG ]] || die "找不到 $CONFIG，先執行：$0 init"
-  eval "$(do_render --env)"
+  local rendered
+  rendered="$(do_render --env)" || die "無法載入全域設定"
+  eval "$rendered"
 }
 
 # 把某台 VM 的變數載入當前 shell：VM_NAME VM_MAC VM_MAC_MODE VM_IP DISK_PATH SEED_PATH
 # REDIR_PORT TPROXY_PORT DNS_PORT CONTROLLER UPSTREAM_HOST UPSTREAM_PORT
 load_vm() {
-  eval "$(do_render --env --only "$1")"
+  local rendered
+  rendered="$(do_render --env --only "$1")" || die "無法載入 VM 設定：$1"
+  eval "$rendered"
 }
 
 vm_names() { do_render --list | cut -f1; }
@@ -543,10 +547,13 @@ cmd_destroy() {
 
   # 重繪 nft：把該台的 saddr 規則拿掉，其餘 VM 不受影響
   if [[ -d $OUT/shared ]]; then
-    do_render --only shared >/dev/null
-    install -m 0644 "$OUT/shared/approx-gw.nft" /etc/approx-gateway/approx-gw.nft 2>/dev/null || true
-    nft -f /etc/approx-gateway/approx-gw.nft 2>/dev/null || true
-    info "nft 規則已重繪"
+    if do_render --only shared >/dev/null \
+        && install -m 0644 "$OUT/shared/approx-gw.nft" /etc/approx-gateway/approx-gw.nft \
+        && nft -f /etc/approx-gateway/approx-gw.nft; then
+      info "nft 規則已重繪"
+    else
+      printf "警告：nft 規則重繪失敗，舊規則仍在作用中，請手動處理\n" >&2
+    fi
   fi
 
   rm -f "$SEED_PATH"
@@ -583,57 +590,240 @@ cmd_teardown() {
   info "網路已移除（VM 磁碟與定義保留，用 destroy 逐台處理）"
 }
 
+# 僅接受單一 IPv4；允許外圍空白，但不可把內部空白拼成有效位址。
+# 下列兩個函式也會傳到客體，保持 POSIX sh 相容。
+ipv4_normalize() {
+  awk '
+    NF { count++; value=$0; sub(/^[[:space:]]+/, "", value); sub(/[[:space:]]+$/, "", value) }
+    END {
+      if (count != 1 || split(value, octets, ".") != 4) exit 1
+      for (i=1; i<=4; i++)
+        if (octets[i] !~ /^[0-9]+$/ || length(octets[i]) > 3 ||
+            (length(octets[i]) > 1 && substr(octets[i],1,1) == "0") || octets[i]+0 > 255) exit 1
+      printf "%s", value
+    }'
+}
+
+public_ipv4_probe() {
+  for url in https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.me/ip; do
+    if out=$(env -u http_proxy -u https_proxy -u all_proxy \
+                 -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+                 curl -q -fsS --noproxy '*' --max-time 8 -4 "$url" 2>/dev/null); then
+      if out=$(printf '%s\n' "$out" | ipv4_normalize); then
+        printf '%s' "$out"; return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+# 宿主與客體都必須繞過顯式代理，客體才真正測到透明代理。
+public_ipv4_host() { ( public_ipv4_probe ); }
+public_ipv4_guest() {
+  vm_ssh "$1" "$(declare -f ipv4_normalize public_ipv4_probe); public_ipv4_probe" 2>/dev/null
+}
+
+# 核對作用中的規則，不以集合存在代替保護生效。
+verify_forward_guard() {
+  local rules="$1" configured
+  # --list 是唯讀且包含所有 VM，不受 verify 的指定目標影響。
+  configured="$(do_render --list)" || return 1
+  printf '%s' "$rules" | "$PYTHON" -c '
+import ipaddress, json, sys
+try:
+    objects = json.load(sys.stdin)["nftables"]
+    def scoped(obj):
+        return obj.get("family") == "ip" and obj.get("table") == "approx_gw"
+    sets = [o["set"] for o in objects if "set" in o and scoped(o["set"])]
+    chains = [o["chain"] for o in objects if "chain" in o and scoped(o["chain"])]
+    rules = [o["rule"] for o in objects if "rule" in o and scoped(o["rule"]) and o["rule"].get("chain") == "forward"]
+    expected = [
+        {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": sys.argv[1]}},
+        {"match": {"op": "!=", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": "@vm_src"}},
+        {"drop": None},
+    ]
+    configured_ips = {ipaddress.IPv4Address(line.split("\t")[1])
+                      for line in sys.argv[2].splitlines()}
+    source_sets = [s for s in sets if s.get("name") == "vm_src"]
+    def member_ip(value):
+        if isinstance(value, dict) and set(value) == {"elem"}:
+            value = value["elem"]["val"]
+        if not isinstance(value, str):
+            raise ValueError("unsupported set element")
+        return ipaddress.IPv4Address(value)
+    valid_set = (len(source_sets) == 1 and source_sets[0].get("type") == "ipv4_addr"
+                 and isinstance(source_sets[0].get("elem"), list)
+                 and bool(configured_ips)
+                 and {member_ip(v) for v in source_sets[0]["elem"]} == configured_ips)
+    valid = (valid_set
+             and any(c.get("name") == "forward" and c.get("type") == "filter" and c.get("hook") == "forward" for c in chains)
+             and bool(rules) and rules[0].get("expr") == expected)
+    sys.exit(0 if valid else 1)
+except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+    sys.exit(1)
+' "$BRIDGE" "$configured"
+}
+
 # ── verify ──────────────────────────────────────────────────────────
+# 驗證的核心不只是「能不能通」，而是「有沒有靜默繞過」。
+# 未受管來源位址的封包會被 forward 鏈的 fail-closed 規則丟棄；
+# 但 IP 漂移、上游設定錯誤這類問題仍需要明確比對才能發現。
 cmd_verify() {
   load_global
+  local targets=() available name
+  available="$(do_render --list)" || die "無法列出 VM 設定"
+  if [[ $# -gt 0 ]]; then
+    targets=("$@")
+    for name in "${targets[@]}"; do
+      printf '%s\n' "$available" | cut -f1 | grep -Fx -- "$name" >/dev/null \
+        || die "找不到 VM：$name"
+    done
+  else
+    mapfile -t targets < <(printf '%s\n' "$available" | cut -f1)
+  fi
   local fail=0
   ok()  { printf '  \033[32m✓\033[0m %s\n' "$*"; }
   bad() { printf '  \033[31m✗\033[0m %s\n' "$*"; fail=1; }
+  warn(){ printf '  \033[33m!\033[0m %s\n' "$*"; }
 
   info "全域"
   systemctl is-active --quiet approx-gateway-net.service && ok "approx-gateway-net 運行中" || bad "approx-gateway-net 未運行"
-  sudo -n nft list table ip approx_gw >/dev/null 2>&1 && ok "nft 規則已載入" || bad "nft 規則缺失"
+  local nft_rules="" nft_read=0
+  # 保留 stderr，讓權限不足與 nft 本身的錯誤可診斷；不互動提權。
+  if nft_rules="$(sudo -n nft -j list table ip approx_gw)"; then
+    nft_read=1
+    ok "nft 規則已讀取"
+  else
+    bad "無法檢查 nft 規則（請確認 nft、sudo 權限及表是否存在；必要時先執行 sudo -v）"
+  fi
   ip rule show | grep -q 'fwmark 0x1 lookup 100' && ok "策略路由" || bad "策略路由缺失"
   sysctl -n "net.ipv4.conf.$BRIDGE.route_localnet" 2>/dev/null | grep -q 1 \
     && ok "route_localnet" || bad "route_localnet 未開啟"
 
-  local targets=()
-  if [[ $# -gt 0 ]]; then targets=("$@"); else mapfile -t targets < <(vm_names); fi
+  local routes
+  if routes="$(ip -j -4 route show table 100)" &&
+      printf '%s' "$routes" | "$PYTHON" -c '
+import json, sys
+try:
+    routes = json.load(sys.stdin)
+    valid = isinstance(routes, list) and any(
+        isinstance(r, dict) and r.get("type") == "local"
+        and r.get("dst") in ("default", "0.0.0.0/0") and r.get("dev") == "lo"
+        for r in routes)
+    sys.exit(0 if valid else 1)
+except (ValueError, TypeError):
+    sys.exit(1)
+'; then
+    ok "TPROXY local default dev lo（table 100）"
+  else
+    bad "TPROXY table 100 缺少 local default dev lo 或無法讀取"
+  fi
 
-  local name
+  if [[ $nft_read -eq 1 ]]; then
+    if verify_forward_guard "$nft_rules"; then
+      ok "nft forward fail-closed 守衛與 vm_src 完整集合內容正確"
+    else
+      bad "nft forward fail-closed 守衛缺失或不符（完整集合內容、hook、bridge、drop 或順序）"
+    fi
+  fi
+
+  # 宿主直連公網 IP，作為「繞過代理」的比對基準。
+  # 必須繞過宿主自身的代理設定，否則量到的是節點 IP，比對就失去意義。
+  local host_ip=""
+  host_ip="$(public_ipv4_host || true)"
+  if [[ -n $host_ip ]]; then
+    ok "宿主直連公網 IP: $host_ip"
+  else
+    warn "無法取得宿主公網 IP，略過「繞過代理」比對"
+  fi
+
+  local -a measured_ips=()
   for name in "${targets[@]}"; do
+    local ip=""
     load_vm "$name"
     info "$name"
     systemctl is-active --quiet "approx-gateway@$name.service" \
       && ok "approx-gateway@$name 運行中" || bad "approx-gateway@$name 未運行"
     if vm_ssh "$name" true 2>/dev/null; then
       ok "SSH 可達（$VM_IP）"
-      local ip
-      ip="$(vm_ssh "$name" 'curl -s --max-time 10 https://api.ipify.org' 2>/dev/null || true)"
-      [[ -n $ip ]] && ok "出口 IP: $ip" || bad "出口 IP 取得失敗"
-      vm_ssh "$name" 'dig +short api.anthropic.com | head -1' 2>/dev/null | grep -qv '^198\.18\.' \
-        && ok "DNS 非 fake-ip" || bad "DNS 疑似 fake-ip"
+
+      # 只檢查通往 VM 閘道的來源，不誤取其他介面的 global 位址。
+      local gip="" route="" gateway_arg
+      printf -v gateway_arg '%q' "$GATEWAY"
+      if route="$(vm_ssh "$name" "ip -4 route get $gateway_arg" 2>/dev/null)"; then
+        gip="$(printf '%s\n' "$route" | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}' | ipv4_normalize || true)"
+      fi
+      if [[ -n $gip && $gip == "$VM_IP" ]]; then
+        ok "客體位址 $gip 與設定相符"
+      else
+        bad "客體閘道路由來源 ${gip:-未知}，設定為 $VM_IP"
+      fi
+
+      ip="$(public_ipv4_guest "$name" || true)"
+      if [[ -z $ip ]]; then
+        bad "出口 IP 取得失敗"
+      elif [[ -n $host_ip && $ip == "$host_ip" ]]; then
+        warn "出口 IP 等於宿主公網 IP（$ip）：可能共用 NAT，無法僅憑相同 IP 判定是否繞過代理"
+      else
+        ok "出口 IP: $ip"
+      fi
+
+      if [[ -n ${VM_EXPECT_EXIT_IP:-} ]]; then
+        if [[ $ip == "$VM_EXPECT_EXIT_IP" ]]; then
+          ok "出口 IP 符合預期（$VM_EXPECT_EXIT_IP）"
+        else
+          bad "出口 IP ${ip:-?} 與預期 $VM_EXPECT_EXIT_IP 不符"
+        fi
+      fi
+
+      local answers="" address seen=0 fake=0
+      if answers="$(vm_ssh "$name" 'dig +short api.anthropic.com A' 2>/dev/null)"; then
+        while IFS= read -r address; do
+          if address="$(printf '%s\n' "$address" | ipv4_normalize)"; then
+            seen=1
+            if [[ $address == 198.18.* || $address == 198.19.* ]]; then fake=1; fi
+          fi
+        done <<< "$answers"
+      fi
+      if [[ $seen -eq 1 && $fake -eq 0 ]]; then
+        ok "DNS 非 fake-ip"
+      else
+        bad "DNS 疑似 fake-ip 或無有效 IPv4 回覆"
+      fi
     else
       bad "SSH 不可達（VM 未開機或 cloud-init 未完成）"
     fi
+    measured_ips+=("$ip")
   done
 
   # 跨 VM：出口 IP 必須不同，否則「每台獨立出口」沒有實現
   if [[ ${#targets[@]} -gt 1 ]]; then
     info "跨 VM 差異"
-    local ips="" dups
-    for name in "${targets[@]}"; do
-      ips+="$(vm_ssh "$name" 'curl -s --max-time 10 https://api.ipify.org' 2>/dev/null || echo "?")"$'\n'
+    local dups missing=0 value
+    for value in "${measured_ips[@]}"; do
+      [[ -n $value ]] || missing=1
     done
-    dups="$(printf '%s' "$ips" | grep -v '^?$' | sort | uniq -d)"
-    [[ -z $dups ]] && ok "出口 IP 各不相同" || bad "出口 IP 重複：$dups"
+    dups="$(printf '%s\n' "${measured_ips[@]}" | awk 'NF' | sort | uniq -d)"
+    if [[ -n $dups ]]; then bad "出口 IP 重複：$dups"
+    elif [[ $missing -eq 1 ]]; then bad "出口 IP 資料不完整，無法確認各不相同"
+    else ok "出口 IP 各不相同"; fi
 
-    local mids=""
+    local -a mids=()
+    missing=0
     for name in "${targets[@]}"; do
-      mids+="$(vm_ssh "$name" 'jq -r .machineID ~/.claude.json 2>/dev/null || echo "?"')"$'\n'
+      value=""
+      if value="$(vm_ssh "$name" 'jq -er ".machineID | select(type == \"string\") | select(length == 64 and test(\"^[0-9a-f]+$\"))" ~/.claude.json' 2>/dev/null)" \
+          && [[ $value =~ ^[0-9a-f]{64}$ ]]; then
+        mids+=("$value")
+      else
+        bad "$name machineID 取得失敗或格式無效（需 64 字元小寫十六進位）"
+        missing=1
+      fi
     done
-    dups="$(printf '%s' "$mids" | grep -v '^?$' | sort | uniq -d)"
-    [[ -z $dups ]] && ok "machineID 各不相同" || bad "machineID 重複：$dups"
+    dups="$(printf '%s\n' "${mids[@]}" | awk 'NF' | sort | uniq -d)"
+    if [[ -n $dups ]]; then bad "machineID 重複：$dups"
+    elif [[ $missing -eq 1 ]]; then bad "machineID 資料不完整，無法確認各不相同"
+    else ok "machineID 各不相同"; fi
   fi
 
   [[ $fail -eq 0 ]] && info "驗證通過" || die "驗證未通過"

@@ -177,6 +177,8 @@ def normalise(cfg: dict) -> dict:
     shared = [normalise_mount(m, guest_user, f"mounts[{i}]")
               for i, m in enumerate(cfg["mounts"])]
     cfg["mounts"] = shared
+    require(isinstance(cfg["vms"], list) and cfg["vms"],
+            "vms 至少要有一台（空清單會讓 nft 的 vm_src set 宣告失敗）")
     vms, names = [], set()
     for i, raw in enumerate(cfg["vms"]):
         require(isinstance(raw, dict), f"vms[{i}] 必須是 mapping")
@@ -204,6 +206,9 @@ def normalise(cfg: dict) -> dict:
             "uuid": str(raw.get("uuid") or derive_uuid(name)),
             "ip": str(raw.get("ip") or derive_ip(cfg, i)),
             "upstream": str(raw.get("upstream") or cfg["gateway"].get("upstream") or ""),
+            # 可選：該台預期的出口 IP。設定後 verify 會精確比對；
+            # 出口等於宿主公網 IP 時僅警告（可能共用 NAT，不能據此證明繞過）。
+            "expect_exit_ip": str(raw.get("expect_exit_ip") or "").strip(),
             "mounts": shared + [normalise_mount(m, guest_user, f"{name}.mounts[{i}]")
                                 for i, m in enumerate(raw.get("mounts") or [])],
             "ports": ports_for(cfg, i),
@@ -322,6 +327,15 @@ def validate(cfg: dict) -> None:
 
         parse_upstream(vm["upstream"])
         validate_timezone(vm["timezone"], f"{name}.timezone")
+
+        if vm["expect_exit_ip"]:
+            try:
+                expect_ip = ipaddress.ip_address(vm["expect_exit_ip"])
+            except ValueError:
+                raise ConfigError(
+                    f"{name}.expect_exit_ip 不是合法 IP：{vm['expect_exit_ip']}") from None
+            require(expect_ip.version == 4,
+                    f"{name}.expect_exit_ip 目前只支援 IPv4：{expect_ip}")
 
         vm_ports = [vm["ports"]["redir"], vm["ports"]["tproxy"], vm["ports"]["dns"]]
         require(len(set(vm_ports)) == 3, f"{name}: redir / tproxy / dns 埠不可重複")
@@ -583,7 +597,11 @@ def nft_fragments(cfg: dict) -> dict[str, str]:
         tproxy.append(f'        iifname "{bridge}" ip saddr {ip} meta l4proto udp '
                       f'tproxy ip to :{p["tproxy"]} meta mark set 0x1 accept')
     ports = sorted({p[k] for vm in cfg["vms"] for k in ("redir", "tproxy", "dns") for p in [vm["ports"]]})
+    # forward 鏈的 fail-closed 依據：只有這些來源位址會被攔截並導向 mihomo。
+    # 空清單會讓 nft 的 set 宣告失敗，所以 validate() 保證 vms 非空。
+    vm_src = ", ".join(vm["ip"] for vm in cfg["vms"])
     return {
+        "VM_SRC": vm_src,
         "DNS_RULES": "\n".join(dns),
         "REDIR_RULES": "\n".join(redir),
         "TPROXY_RULES": "\n".join(tproxy),
@@ -651,6 +669,7 @@ def vm_values(cfg: dict, vm: dict) -> dict[str, str]:
         "VM_MAC_MODE": vm["mac_mode"],
         "VM_UUID": vm["uuid"],
         "VM_IP": vm["ip"],
+        "VM_EXPECT_EXIT_IP": vm["expect_exit_ip"],
         "VCPU": str(vm["vcpu"]),
         "MEM_GB": str(vm["memory_gb"]),
         "DISK_SIZE_GB": str(vm["disk_size_gb"]),
@@ -739,6 +758,7 @@ def env_values(cfg: dict, scope: str | None) -> dict[str, str]:
         "GUEST_TZ": vm["timezone"],
         "VM_UUID": vm["uuid"],
         "VM_IP": vm["ip"],
+        "VM_EXPECT_EXIT_IP": vm["expect_exit_ip"],
         "VCPU": str(vm["vcpu"]),
         "MEM_GB": str(vm["memory_gb"]),
         "DISK_SIZE_GB": str(vm["disk_size_gb"]),
