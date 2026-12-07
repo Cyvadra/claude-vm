@@ -88,12 +88,13 @@ next boot 時 Claude Code 會重新產生 `userID` 與 `machineID`。
    `.claude.json`／`.credentials.json`，且 commit 作者不是宿主身分（`git log --format='%ae' | sort -u`）。
 4. **上線後跑 `audit`，必須全綠**；換帳號或移交前跑 `reset`，再跑一次 `audit`。
 
-## 5. 遙測與非必要流量（已內建於 cloud-init）
+## 5. 遙測與非必要流量（沿用上游預設：開啟）
 
-遙測關掉只影響識別通道裡最外圍的一層；`metadata.user_id` 照送。從現在起這是**預設值**，
-不需要手動設定：cloud-init 會寫兩個地方，兩者內容一致。
+cloud-init 不再關閉遙測。guest 的 `~/.claude/settings.json` 只保留 `cleanupPeriodDays`，
+不寫任何 `DISABLE_*` 變數，因此 Claude Code 沿用上游預設：第一方 event_logging、
+Sentry（符合帳號與直連條件時）、Datadog 與 feature flag 評估都會運作。
 
-`/etc/claude-vm/claude-settings.json` → 安裝為 `~/.claude/settings.json`：
+要關閉時，在 guest 的 `~/.claude/settings.json` 加入：
 
 ```json
 {
@@ -109,13 +110,17 @@ next boot 時 Claude Code 會重新產生 `userID` 與 `machineID`。
 }
 ```
 
-`/etc/profile.d/claude-vm-telemetry.sh` 匯出同一組變數，覆蓋不讀 settings.json 的啟動路徑。
+這些變數只檢查真值，寫 `"0"` 仍會被視為關閉；要開啟就必須完全不寫。
+非登入 shell（`ssh host cmd`、腳本）不讀 `settings.json` 的時機，另用 profile.d
+或 `/etc/environment` 匯出同一組變數。
 
 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` 是總開關，會一併關掉 feature flag 評估，
-Remote Control 因此不可用——這是刻意的取捨。
+Remote Control 也會不可用。
 
 `cleanupPeriodDays` 直接決定 `~/.claude/projects/*.jsonl` 留多久（預設 30 天）；
 7 天讓跨帳號殘留的視窗更小。
+
+遙測開關只影響識別通道裡最外圍的一層；`metadata.user_id` 走推理路徑，一律照送。
 
 ## 6. 檢查表
 
@@ -142,6 +147,6 @@ bin/claude-vm audit <name>
   這不是客戶端能修的，也不該假裝能修。
 - **`/etc/machine-id` 重建後不變。** 它由 VM 名稱派生（`render.py: derive_uuid()`），
   所以 `claude-vm` 重新建幾次都是同一個值。它只出現在 OTEL 的 `host.id`，
-  遙測關閉後不會送出；真要換掉它，得改 VM 名稱或讓 UUID 隨機（會失去「同一台的穩定識別」）。
+  遙測開啟時會送出；要換掉它得改 VM 名稱或讓 UUID 隨機（會失去「同一台的穩定識別」）。
 - 本文件不提供「讓一台機器看起來像另一台」的手段（偽造 KYC、支付、硬體指紋）。
   那些屬於 [Usage Policy](https://www.anthropic.com/legal/aup) 明文禁止的範圍。

@@ -185,37 +185,17 @@ write_files:
       [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
       [ -x "$HOME/miniconda3/bin/conda" ] && . "$HOME/miniconda3/etc/profile.d/conda.sh"
 
-  # 預設關閉 Claude Code 的全部遙測與非必要流量。
-  # 寫進 settings.json 的 env 區塊：登入與非登入 shell 都生效，不依賴 profile.d。
-  # CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC 是總開關，會一併關掉 feature flag
-  # 評估與 Remote Control；這是刻意的取捨。
-  # 注意：這只關遙測。推理請求本身的 metadata.user_id 不受任何開關影響。
+  # 預設沿用 Claude Code 上游的遙測與非必要流量設定（開啟）。
+  # 不要在 env 或 profile.d 寫 DISABLE_TELEMETRY 等變數：Claude Code 對這些
+  # 變數只檢查真值，寫 "0" 仍會被視為關閉，要開啟就只能完全不寫。
+  # 這裡只保留 cleanupPeriodDays。
+  # 注意：遙測開關不影響推理請求本身的 metadata.user_id，它一律照送。
   - path: /etc/claude-vm/claude-settings.json
     permissions: '0644'
     content: |
       {
-        "env": {
-          "DISABLE_TELEMETRY": "1",
-          "DISABLE_ERROR_REPORTING": "1",
-          "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-          "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
-          "DISABLE_FEEDBACK_COMMAND": "1",
-          "DISABLE_BUG_COMMAND": "1"
-        },
         "cleanupPeriodDays": 7
       }
-
-  - path: /etc/profile.d/claude-vm-telemetry.sh
-    permissions: '0644'
-    content: |
-      # 與 ~/.claude/settings.json 的 env 同步。profile.d 不涵蓋非登入 shell，
-      # 兩邊都寫是為了讓任何啟動路徑的行為一致。
-      export DISABLE_TELEMETRY=1
-      export DISABLE_ERROR_REPORTING=1
-      export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-      export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
-      export DISABLE_FEEDBACK_COMMAND=1
-      export DISABLE_BUG_COMMAND=1
 
 runcmd:
   # sshd 若在 write_files 之前就啟動，讀不到上面新增的 drop-in；
@@ -265,7 +245,7 @@ runcmd:
     fi
 
   # Claude Code 原生安裝（自帶執行期，不需 Node.js）
-  # 先把關閉遙測的 settings.json 放好，讓第一次啟動就生效。
+  # 先把 settings.json 放好，讓第一次啟動就生效。
   - [bash, -c, "install -d -o @@GUEST_USER@@ -g @@GUEST_USER@@ -m 0700 /home/@@GUEST_USER@@/.claude"]
   - [bash, -c, "install -o @@GUEST_USER@@ -g @@GUEST_USER@@ -m 0644 /etc/claude-vm/claude-settings.json /home/@@GUEST_USER@@/.claude/settings.json"]
   - sudo -u @@GUEST_USER@@ -H bash -lc 'curl -fsSL --connect-timeout 10 --max-time 120 https://claude.ai/install.sh | bash'
