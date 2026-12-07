@@ -13,6 +13,8 @@ users:
     # uid 必須與宿主檔案擁有者一致，virtiofs 的 passthrough 模式才能正確映射
     uid: @@GUEST_UID@@
     groups: [sudo]
+    # cloud-init 的 users 模組在 packages 之前執行，此時 zsh 還沒裝；
+    # 這裡一律建 bash，runcmd 再用 usermod 改成 guest.shell。
     shell: /bin/bash
     sudo: ["ALL=(ALL) NOPASSWD:ALL"]
     lock_passwd: true
@@ -34,6 +36,7 @@ packages:
   - less
   - vim
   - tmux
+  - zsh
   - htop
   - rsync
   # Claude Code 執行期依賴
@@ -156,6 +159,18 @@ write_files:
       sudo -u @@GUEST_USER@@ -H ssh-keygen -t ed25519 -N '' \
         -C '@@SSH_KEY_COMMENT@@' -f "$K"
 
+  # zsh 不讀 /etc/profile，因此預設不會載入 /etc/profile.d。
+  # Ubuntu 的 /etc/zsh/zprofile 只有註解，這裡補上 Debian 慣例的那一行：
+  # 在 sh 模擬下 source /etc/profile，讓工具鏈 PATH 對 zsh 登入 shell 也成立。
+  # 不寫 ~/.zprofile：那會讓每個使用者各自維護一份，且 ~/.zprofile 也可能
+  # 被宿主目錄掛載覆蓋。
+  - path: /etc/zsh/zprofile
+    permissions: '0644'
+    content: |
+      # 由 claude-vm 產生。zsh 不讀 /etc/profile，/etc/profile.d 因此不會載入，
+      # 而工具鏈（~/.local/bin、GOROOT、nvm、conda）全在 profile.d。
+      emulate sh -c '. /etc/profile'
+
   # 工具鏈與快取全部由宿主共享（virtiofs），客體不安裝也不重複佔用磁碟。
   # 路徑與宿主一致，所以 Go 與 npm 的預設值直接可用。
   - path: /etc/profile.d/claude-vm-toolchain.sh
@@ -256,5 +271,13 @@ runcmd:
   - sudo -u @@GUEST_USER@@ -H bash -lc 'curl -fsSL --connect-timeout 10 --max-time 120 https://claude.ai/install.sh | bash'
 
   - sudo -u @@GUEST_USER@@ -H bash -lc 'claude --version'
+
+  # 套件已安裝完，這時才能安全地切換登入 shell（見 users 區塊的說明）。
+  - [usermod, -s, "@@GUEST_SHELL@@", "@@GUEST_USER@@"]
+
+  # 非登入 shell（ssh host cmd、腳本）不會載入 profile.d，用 /usr/local/bin 的
+  # 符號連結讓 claude 在任何 PATH 下都能用。指向 ~/.local/bin/claude 這個
+  # 符號連結；原生安裝器自動更新時只會重指內層，外層不必跟著改。
+  - [ln, -sf, /home/@@GUEST_USER@@/.local/bin/claude, /usr/local/bin/claude]
 
 final_message: "claude-vm ready after $UPTIME seconds"

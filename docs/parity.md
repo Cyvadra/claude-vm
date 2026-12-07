@@ -7,6 +7,8 @@
 
 | 項目 | 機制 |
 |------|------|
+| 登入 shell | `guest.shell` 可設 bash 或 zsh；zsh 由 `/etc/zsh/zprofile` 載入 `/etc/profile.d`（D18） |
+| 工具鏈 PATH | bash 走 `/etc/profile.d`；`claude` 另建 `/usr/local/bin/claude`，非登入 shell 也找得到（D18） |
 | Go 工具鏈 | `/usr/local/go` 共享；`GOROOT`/`GOPATH` 路徑一致，但 `GOMODCACHE`/`GOCACHE` 在**各 VM 本地磁碟**（D13） |
 | Go 環境設定 | 部署時讀宿主 `go env`，8 個鍵寫入客體 `~/.config/go/env`（含 `GOPROXY` 鏡像） |
 | Node / nvm | `~/.nvm` 共享，`node -v` 兩邊一致 |

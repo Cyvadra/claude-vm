@@ -271,3 +271,32 @@ iifname "<bridge>" ip saddr != @vm_src drop
 
 **既有 VM**：`/etc/claude-vm/gitconfig` 是 cloud-init 首次開機寫入的，不會自動更新；
 需手動覆蓋，或更新該檔後再跑 `bin/claude-vm reset --scrub-git`。新渲染的 VM 直接生效。
+
+## D18　登入 shell 可設定，補上 zsh 的 PATH（2026-12-07）
+
+**背景**：客體內安裝 zsh 並 `chsh` 之後，`claude` 變成找不到。執行檔其實在
+`~/.local/bin/claude`，問題在 PATH：工具鏈全部寫在 `/etc/profile.d/claude-vm-toolchain.sh`，
+而 zsh 不讀 `/etc/profile`。Ubuntu 的 `/etc/zsh/zprofile` 只有註解，沒有載入
+`/etc/profile`，於是 zsh 登入 shell 只繼承 sshd 的最小 PATH，`~/.local/bin`、
+`GOROOT`、nvm、conda 全部消失。只有 bash 登入 shell 正常。
+
+**選擇**：
+
+1. `guest.shell`（預設 `/bin/bash`）可設為 `/usr/bin/zsh`，並把 `zsh` 納入安裝套件。
+   使用者仍由 cloud-init 的 `users` 模組以 `/bin/bash` 建立：該模組在 `packages`
+   之前執行，當時 zsh 尚未安裝，直接指定會建立失敗。runcmd 最後再 `usermod -s`
+   切換。
+2. 寫入 `/etc/zsh/zprofile`：`emulate sh -c '. /etc/profile'`，讓 zsh 登入 shell
+   也載入 `/etc/profile.d`。不寫 `~/.zprofile`，避免每個使用者各一份，且家目錄
+   有可能被宿主目錄掛載覆蓋。
+3. cloud-init 最後建立 `/usr/local/bin/claude -> /home/<user>/.local/bin/claude`，
+   與 `go` 相同做法。非登入 shell（`ssh host cmd`、腳本、systemd）不載入 profile.d，
+   只能靠固定的 PATH 位置。
+
+**代價**：`/usr/local/bin/claude` 指向客體使用者的安裝，專案本來就是單一 guest 使用者，
+多使用者需要另做。原生安裝器自動更新只會重指 `~/.local/bin/claude`，外層連結
+跟著走，不需維護版本。
+
+**既有 VM**：cloud-init 只在首次開機執行。已存在的 VM 需手動補
+`/etc/zsh/zprofile` 與 `/usr/local/bin/claude` 連結，或重建；`~/.zprofile` 也可
+臨時補救，但只影響單一使用者。

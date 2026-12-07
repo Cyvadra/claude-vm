@@ -301,6 +301,11 @@ def validate(cfg: dict) -> None:
     require(len(set(services)) == len(services), "gateway.host_services 有重複端口")
 
     require(int(guest["uid"]) > 0, "guest.uid 不可為 0（root）")
+    shell = str(guest.get("shell", "/bin/bash"))
+    require(shell.startswith("/"), f"guest.shell 必須是絕對路徑：{shell}")
+    # 客體只安裝 bash 與 zsh；其他 shell 會讓 sshd 拒絕登入。
+    require(Path(shell).name in ("bash", "zsh"),
+            f"guest.shell 只支援 bash 或 zsh：{shell}")
     # 全域值是預設；每台可覆寫（normalise 已把實際值放進 vm["timezone"]）
     validate_timezone(str(guest.get("timezone", "UTC")), "guest.timezone")
 
@@ -655,6 +660,7 @@ def global_values(cfg: dict) -> dict[str, str]:
         "HOST_LAN": str(net["host_lan"]),
         "GUEST_USER": str(guest["user"]),
         "GUEST_UID": str(int(guest["uid"])),
+        "GUEST_SHELL": str(guest.get("shell", "/bin/bash")),
         "GUEST_TZ": str(guest.get("timezone", "UTC")),
         "HOST_SVC": ", ".join(str(int(p)) for p in gw["host_services"]),
         "LOCALFWD_PORTS": ", ".join(str(int(p)) for p in gw["host_services"]),

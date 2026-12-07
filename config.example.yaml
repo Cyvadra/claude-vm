@@ -52,6 +52,9 @@ guest:
   user: claude
   # 必須與宿主檔案擁有者一致，virtiofs 的 passthrough 模式才能正確映射
   uid: 1000
+  # 登入 shell。只支援 bash 與 zsh；zsh 會一併安裝並補上
+  # /etc/zsh/zprofile，讓 /etc/profile.d 的工具鏈 PATH 生效。
+  shell: /bin/bash
   # 全域預設時區，可被每台 VM 的 timezone 覆寫。
   # 需存在於 tzdata；建議與該台出口 IP 的地理位置一致。
   timezone: America/New_York
