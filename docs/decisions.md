@@ -300,3 +300,44 @@ iifname "<bridge>" ip saddr != @vm_src drop
 **既有 VM**：cloud-init 只在首次開機執行。已存在的 VM 需手動補
 `/etc/zsh/zprofile` 與 `/usr/local/bin/claude` 連結，或重建；`~/.zprofile` 也可
 臨時補救，但只影響單一使用者。
+
+## D19　共用宿主 Go 工具（唯讀）與 shellcheck（2026-12-08）
+
+**背景**：VM 內只找得到 `go`。`/usr/local/go` 已共享，`profile.d` 的 PATH 也有
+`$GOPATH/bin`，但 `GOPATH=$HOME/go` 是客體本地路徑；宿主用 `go install` 裝的
+`golangci-lint`、`swag`、`gopls` 等都在宿主 `~/go/bin`，從未掛進 VM。
+`shellcheck` 宿主本身沒有安裝。
+
+**選擇**：
+
+1. `render.py` 自動偵測宿主 Go 工具目錄：`GOBIN` → `GOPATH` 第一項 `/bin` →
+   `~/go/bin`。偵測不到就略過，`claude-vm check` 仍須通過。
+   候選目錄必須在家目錄之下，且不是 `~/.local/bin`、`~/bin` 或 `DENY_MOUNTS`
+   內的路徑；不合格就警告並略過，不讓 `check` 失敗。
+2. 偵測到時以**唯讀** virtiofs 掛到客體 `/opt/claude-vm/host-go-bin`，
+   tag 固定為 `host-go-bin`。不掛在客體 `$HOME/go/bin`：那裡是 `GOPATH/bin`，
+   `go install` 要寫入，且共用目錄不可並發寫入（D13）。掛在 `/opt` 也讓
+   `chown_cmd` 不必處理家目錄內的宿主檔案。
+3. `guest.go_tools` 可設 `auto`（預設）或 `none`，比照 `guest.ssh_keys`。
+4. PATH 把 `/opt/claude-vm/host-go-bin` 放在最後，客體自行 `go install` 的版本
+   與系統套件（apt 的 `gh`、`shellcheck` 等）都優先。非登入 shell 不讀 profile.d，改由
+   `/etc/claude-vm/link-host-go-tools.sh` 把工具 `ln -sf` 到 `/usr/local/bin`；
+   `claude-vm-host-go-tools.service` 每次開機刷新。既有檔案、非本腳本管理的
+   連結、以及 `go`/`gofmt` 一律不覆蓋。
+5. `shellcheck` 宿主沒有，直接加入 cloud-init 的 apt 套件（noble `universe`）。
+
+**架構前提**：樂觀假設客體 CPU 架構與宿主相同（目前映像固定 amd64）。
+架構不同或客體 glibc 較舊時，共享 binary 會 `Exec format error` 或
+`GLIBC_... not found`；fallback 是在客體自行 `go install`。
+
+**安全性**：宿主 binary 變成可在 VM 內執行，這是新的信任面；但 `/usr/local/go`
+與 `~/.ssh` 本來就共享，隔離等級沒有再下降。fstab 的 `ro` 是一般掛載選項，
+有 root 的客體仍可 remount；本設計防的是正常寫回，不是對抗惡意客體。
+libvirt `<readonly/>` 需要較新的 virtiofsd，這裡不依賴它。
+
+**既有 VM**：cloud-init 不重跑，重建（`destroy --purge` 後 `up`）是乾淨路徑；
+`~/workspace` 在宿主，專案資料不受影響，客體本地登入與快取會消失。
+
+**否決的替代**：掛在客體 `~/go/bin`（與 `go install` 衝突、違反 D13）；
+共享整個 `~/.local/bin`（含大量宿主專屬 Python entry-point 與絕對路徑）；
+在每台 VM 用 `go install` 重裝（每台下載、耗時、佔空間）。

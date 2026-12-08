@@ -113,7 +113,7 @@ ssh -i .state/keys/<name> -o UserKnownHostsFile=.state/keys/<name>.known_hosts c
 
 `~/.ssh` 是唯一開放共用身分目錄的例外，設定方式見 `config.yaml` 的 `mounts`；不想要就把它從 `mounts` 移除。
 
-仍然共用的：`~/.kube`、`~/.docker`、`~/.nvm`、`~/programs`、`/usr/local/go`。每台的上游與出口則各自獨立。這些是明示的取捨，理由見 `docs/decisions.md` 的 D11/D12。
+仍然共用的：`~/.kube`、`~/.docker`、`~/.nvm`、`~/programs`、`/usr/local/go`、宿主 Go 工具目錄（`~/go/bin` 等，唯讀；D19）。每台的上游與出口則各自獨立。這些是明示的取捨，理由見 `docs/decisions.md` 的 D11/D12。
 
 **共用目錄只保證並發讀取安全。** 兩個 virtiofsd 掛載同一個宿主目錄時快取不互通，並發寫入會出現 rename 失敗或找不到剛建立的檔案。因此 `GOMODCACHE`、`GOCACHE`、npm cache 與 `~/workspace` 都在各 VM 本地磁碟。見 D13。`~/.ssh` 是刻意的例外：它必須讀寫才能更新 `known_hosts` 與 `config`，多台並發寫入仍可能掉條目；私鑰是唯讀使用。見 D15。
 

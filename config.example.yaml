@@ -67,6 +67,15 @@ guest:
   # 只讀公鑰檔，不讀私鑰；解析不了的行會略過。
   ssh_keys: scan
 
+  # 宿主 Go 工具（`go install` 的產物，例如 golangci-lint、swag、gopls）
+  # 是否帶進客體：
+  #   auto ─ 偵測宿主 GOBIN、GOPATH/bin 或 ~/go/bin，以唯讀 virtiofs 掛到
+  #          /opt/claude-vm/host-go-bin，並補進 PATH 與 /usr/local/bin 連結
+  #   none ─ 不掛入，客體只使用自己 `go install` 的工具
+  # 宿主沒有該目錄時自動略過，`claude-vm check` 不受影響。
+  # 前提：客體 CPU 架構與宿主相同（本專案映像固定 amd64）。
+  go_tools: auto
+
 # 共用掛載：所有 VM 都掛同一份工具鏈。
 #
 # 注意：多個 virtiofsd 掛載同一個宿主目錄時，彼此的 dentry/attr 快取不互通。
@@ -83,6 +92,9 @@ guest:
 #   ~/.aws     ~/.config/gcloud  ~/.netrc  ~/.git-credentials
 # 這些承載帳號層或宿主層身分，掛進去等於把多台機器綁成同一身分。
 # ~/.ssh 是例外，可以掛（見下方）；那是明示的取捨，不是遺漏。
+#
+# 宿主 Go 工具目錄（~/go/bin 等）由 render.py 依 guest.go_tools 自動注入，
+# 不必在此列出；要關閉請設 guest.go_tools: none。
 mounts:
   # tag 就是客體 virtiofs 的 target 名稱，會寫進 fstab，必須穩定。
   - { source: /usr/local/go,     tag: go-root }       # GOROOT（root 擁有，客體實際唯讀）

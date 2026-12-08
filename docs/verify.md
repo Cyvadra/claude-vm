@@ -58,6 +58,10 @@ touch /home/claude/workspace/.rw-test && rm /home/claude/workspace/.rw-test
 go version && go build ./...           # 在某個 Go 專案下
 node -v && npm -v
 rg --files | wc -l
+# 宿主 Go 工具（D19）：登入與非登入 shell 都要找得到
+command -v golangci-lint swag shellcheck
+findmnt -no FSTYPE,OPTIONS /opt/claude-vm/host-go-bin   # virtiofs,ro
+ssh <guest> 'command -v golangci-lint swag shellcheck'  # 非登入 shell 走 /usr/local/bin
 ```
 
 **通過標準**：讀寫正常、宿主端檔案擁有者不變、`go build` 不因檔案鎖失敗、唯讀掛載寫入被拒。
@@ -123,7 +127,9 @@ DNS 檢查掃描全部 A 回覆（忽略 CNAME），至少需要一個有效 IPv
 bash -n bin/claude-vm
 bash tests/verify.sh
 python3 -I tests/nft_render.py
+python3 -I tests/toolchain_render.py
 ```
 
 測試使用實際函式與模擬的 SSH、curl、nft 等依賴，不連網、不變更服務、防火牆或 VM。涵蓋真實 loader 的失敗與部分輸出、未知目標、單次 nft 讀取與權限診斷，以及 table 100 路由缺失／格式／類型／介面錯誤。
 `nft_render.py` 使用合成設定檢查渲染後的 DNAT 豁免、DNS priority 與 per-VM TPROXY 順序；這是結構與條件測試，不代表已在核心或部署環境實測 UDP 封包路徑。
+`toolchain_render.py` 使用暫存目錄檢查宿主 Go bin 偵測順序、唯讀掛載注入、fstab/domain 輸出與 `guest.go_tools: none` 的關閉行為；不執行宿主工具，也不變更掛載。

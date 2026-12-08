@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import functools
 import ipaddress
 import json
 import os
@@ -63,6 +64,12 @@ DENY_MOUNTS = [
     "~/.netrc",
     "~/.git-credentials",
 ]
+
+# 宿主 `go install` 的產物（golangci-lint、swag、gopls…）以唯讀 virtiofs 掛進客體。
+# 刻意不掛在客體 `$HOME/go/bin`：那是 GOPATH/bin，客體 `go install` 會寫入，
+# 且共用目錄不可並發寫入（D13）。掛在 /opt 也讓 chown_cmd 不碰宿主檔案。
+HOST_GO_BIN_TARGET = "/opt/claude-vm/host-go-bin"
+HOST_GO_BIN_TAG = "host-go-bin"
 
 
 def invoking_home() -> Path:
@@ -174,8 +181,14 @@ def normalise(cfg: dict) -> dict:
     cfg["guest"].setdefault("ssh_keys", "scan")
     require(str(cfg["guest"]["ssh_keys"]) in ("scan", "none"),
             "guest.ssh_keys 只接受 scan（掃 ~/.ssh/*.pub）或 none")
+    # 宿主 Go 工具是否唯讀共用；預設自動偵測。
+    cfg["guest"].setdefault("go_tools", "auto")
+    require(str(cfg["guest"]["go_tools"]) in ("auto", "none"),
+            "guest.go_tools 只接受 auto（偵測宿主 GOBIN/GOPATH/bin）或 none")
     shared = [normalise_mount(m, guest_user, f"mounts[{i}]")
               for i, m in enumerate(cfg["mounts"])]
+    if str(cfg["guest"]["go_tools"]) == "auto":
+        shared = host_go_tools_mount(shared, invoking_home())
     cfg["mounts"] = shared
     require(isinstance(cfg["vms"], list) and cfg["vms"],
             "vms 至少要有一台（空清單會讓 nft 的 vm_src set 宣告失敗）")
@@ -362,8 +375,9 @@ def validate(cfg: dict) -> None:
 
 # ── 宿主環境偵測（所有 VM 共用）─────────────────────────────────────
 
-def detect_go_env(home_src: Path, home_dst: Path) -> dict[str, str]:
-    """讀取宿主 `go env`，把需要在客體重現的設定挑出來。
+@functools.lru_cache(maxsize=None)
+def run_go_env(home_src: Path) -> dict:
+    """回傳宿主 `go env -json` 的結果；找不到 go 或失敗時回空 dict。
 
     sudo 的 secure_path 不含 /usr/local/go/bin，直接呼叫 "go" 會找不到，
     且 root 會讀 /root/.config/go/env，所以必須顯式指定 HOME。
@@ -384,6 +398,12 @@ def detect_go_env(home_src: Path, home_dst: Path) -> dict[str, str]:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
         return {}
+    return data if isinstance(data, dict) else {}
+
+
+def detect_go_env(home_src: Path, home_dst: Path) -> dict[str, str]:
+    """讀取宿主 `go env`，把需要在客體重現的設定挑出來。"""
+    data = run_go_env(home_src)
 
     env: dict[str, str] = {}
     for key in GO_ENV_KEYS:
@@ -392,6 +412,74 @@ def detect_go_env(home_src: Path, home_dst: Path) -> dict[str, str]:
             continue
         env[key] = val.replace(str(home_src), str(home_dst))
     return env
+
+
+def pick_go_bin_dir(go_env: dict, home_src: Path) -> Path | None:
+    """GOBIN → GOPATH 第一項/bin → ~/go/bin；只回傳存在的絕對目錄。
+
+    宿主沒有 Go 工具目錄是正常情況（新機器、純 runtime），回 None 讓呼叫端略過，
+    不能讓 `claude-vm check` 因此失敗。
+    """
+    def as_path(value: str) -> Path:
+        if value.startswith("~/"):
+            return home_src / value[2:]
+        return Path(value)
+
+    candidates: list[Path] = []
+    gobin = str(go_env.get("GOBIN", "") or "").strip()
+    if gobin:
+        candidates.append(as_path(gobin))
+
+    gopath = str(go_env.get("GOPATH", "") or "").strip()
+    first = next((p for p in gopath.split(os.pathsep) if p), "")
+    if first:
+        candidates.append(as_path(first) / "bin")
+
+    candidates.append(home_src / "go" / "bin")
+    for path in candidates:
+        if not (path.is_absolute() and path.is_dir()):
+            continue
+        reason = unsafe_go_bin_reason(path, home_src)
+        if reason is None:
+            return path
+        print(f"warning: 略過宿主 Go 工具目錄 {path}：{reason}", file=sys.stderr)
+    return None
+
+
+def unsafe_go_bin_reason(path: Path, home_src: Path) -> str | None:
+    """GOBIN 可指到任意目錄；只接受家目錄內、非通用 bin 的目錄（D19）。"""
+    resolved, home = path.resolve(), home_src.resolve()
+    if home not in resolved.parents:
+        return "不在家目錄之下"
+    if resolved == home / ".local" / "bin" or resolved == home / "bin":
+        return "是通用 bin 目錄，會連同非 Go 的檔案一起共用"
+    try:
+        check_mount_allowed(resolved, "go_tools")
+    except ConfigError as exc:
+        return str(exc)
+    return None
+
+
+def detect_host_go_bin(home_src: Path | None = None) -> Path | None:
+    home = home_src or invoking_home()
+    return pick_go_bin_dir(run_go_env(home), home)
+
+
+def host_go_tools_mount(shared: list[dict], home_src: Path) -> list[dict]:
+    """把宿主 Go 工具目錄以唯讀方式加入共用掛載；已存在或偵測不到時原樣回傳。"""
+    host_bin = detect_host_go_bin(home_src)
+    if host_bin is None:
+        return shared
+    if any(str(m.get("tag", "")) == HOST_GO_BIN_TAG
+           or str(m.get("target", "")) == HOST_GO_BIN_TARGET
+           for m in shared):
+        return shared
+    return [*shared, {
+        "source": str(host_bin),
+        "target": HOST_GO_BIN_TARGET,
+        "tag": HOST_GO_BIN_TAG,
+        "read_only": True,
+    }]
 
 
 def detect_condarc() -> str:
@@ -676,6 +764,7 @@ def vm_values(cfg: dict, vm: dict) -> dict[str, str]:
     npm_registry = detect_npm_registry(home_host)
     condarc = detect_condarc()
     name = vm["name"]
+    has_host_go = any(m.get("tag") == HOST_GO_BIN_TAG for m in vm["mounts"])
 
     # git 身分沿用宿主 `git config --global`；宿主沒設定時才退回 per-VM 名稱。
     git_identity = detect_git_identity(home_host)
@@ -709,6 +798,11 @@ def vm_values(cfg: dict, vm: dict) -> dict[str, str]:
         "FSTAB_LINES": fstab_lines(vm["mounts"]),
         "MOUNT_MKDIR": mkdir_lines(vm["mounts"]),
         "MOUNT_CHOWN": chown_cmd(vm["mounts"], str(guest["user"])),
+        "HOST_GO_PATH": ":" + HOST_GO_BIN_TARGET if has_host_go else "",
+        "HOST_GO_RUNCMD": (
+            "  - [systemctl, enable, claude-vm-host-go-tools.service]\n"
+            "  - [/etc/claude-vm/link-host-go-tools.sh]" if has_host_go
+            else "  # guest.go_tools=none 或宿主無 Go 工具目錄：不啟用連結單元"),
         "GO_ENV_FILE": "      # 宿主未偵測到 Go，略過\n" if not go_env
                        else "\n".join(f"      {k}={v}" for k, v in sorted(go_env.items())) + "\n",
         "GIT_CONFIG": (f"      [user]\n      \tname = {git_name}\n"

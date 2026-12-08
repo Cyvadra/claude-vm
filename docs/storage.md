@@ -10,6 +10,7 @@
 | `~/.nvm` | `/home/<user>/.nvm` | 讀寫 | 共用，不可並發寫入 |
 | `~/.kube` | `/home/<user>/.kube` | 讀寫 | 憑證，D12 的明示取捨 |
 | `~/.docker` | `/home/<user>/.docker` | 讀寫 | 憑證，D12 的明示取捨 |
+| `~/go/bin`（或偵測到的 `GOBIN`／`GOPATH/bin`） | `/opt/claude-vm/host-go-bin` | **唯讀** | 宿主 Go 工具，D19；由 render 自動注入 |
 
 `GOMODCACHE`（`~/go/pkg/mod`）、`GOCACHE`（`~/.cache/go-build`）與 npm cache
 **不在掛載清單**，留在各 VM 本地磁碟。實際清單由 `config.yaml` 的 `mounts` 決定。
@@ -29,7 +30,7 @@ export GOROOT=/usr/local/go
 export GOPATH=$HOME/go
 export GOMODCACHE=$HOME/go/pkg/mod
 export GOCACHE=$HOME/.cache/go-build
-export PATH=$GOROOT/bin:$GOPATH/bin:$HOME/.local/bin:$PATH
+export PATH=$GOROOT/bin:$GOPATH/bin:$HOME/.local/bin:$PATH:/opt/claude-vm/host-go-bin
 export NVM_DIR=$HOME/.nvm
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
 ```

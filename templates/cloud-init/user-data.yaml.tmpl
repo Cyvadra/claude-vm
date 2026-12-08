@@ -52,6 +52,9 @@ packages:
   # 工具鏈：與宿主對齊
   - gh
   - docker.io
+  # Go 工具（golangci-lint、swag…）由宿主 ~/go/bin 唯讀共用；
+  # shellcheck 宿主未安裝，客體直接從 apt（universe）取得。
+  - shellcheck
 
 write_files:
   # 管理金鑰與 sshd 設定放在 /etc，不受 ~/.ssh 共用掛載影響。
@@ -159,6 +162,66 @@ write_files:
       sudo -u @@GUEST_USER@@ -H ssh-keygen -t ed25519 -N '' \
         -C '@@SSH_KEY_COMMENT@@' -f "$K"
 
+  # 宿主 Go 工具目錄是唯讀 virtiofs。非登入 shell（ssh host cmd、腳本、
+  # Claude Code 的 Bash 工具）不讀 profile.d，因此把工具連結到 /usr/local/bin；
+  # 每次開機由 systemd 單元刷新，宿主新裝的工具不必重建 VM 就會出現。
+  - path: /etc/claude-vm/link-host-go-tools.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+
+      src=/opt/claude-vm/host-go-bin
+      mounted=0
+      if findmnt -n -o FSTYPE --target "$src" 2>/dev/null | grep -qx virtiofs; then
+        mounted=1
+      fi
+
+      # 清掉本腳本建立、且已失效的連結（掛載不在或宿主工具被移除）。
+      for link in /usr/local/bin/*; do
+        [ -L "$link" ] || continue
+        name=${link##*/}
+        case "$(readlink "$link")" in
+          "$src"/*)
+            if [ "$mounted" -ne 1 ] || [ ! -x "$src/$name" ]; then
+              rm -f "$link"
+            fi
+            ;;
+        esac
+      done
+
+      [ "$mounted" -eq 1 ] || exit 0
+
+      for tool in "$src"/*; do
+        [ -f "$tool" ] && [ -x "$tool" ] || continue
+        name=${tool##*/}
+        case "$name" in
+          # 宿主的 Go bin 可能有舊版 go/gofmt，正式連結必須勝出。
+          go|gofmt) continue ;;
+          *[!A-Za-z0-9._+-]*) continue ;;
+        esac
+        dest=/usr/local/bin/$name
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+          # 保留既有檔案與非本腳本管理的連結。
+          [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src/$name" ] || continue
+        fi
+        ln -sf "$tool" "$dest"
+      done
+
+  - path: /etc/systemd/system/claude-vm-host-go-tools.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Link read-only host Go tools into /usr/local/bin
+      After=local-fs.target remote-fs.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/etc/claude-vm/link-host-go-tools.sh
+
+      [Install]
+      WantedBy=multi-user.target
+
   # zsh 不讀 /etc/profile，因此預設不會載入 /etc/profile.d。
   # Ubuntu 的 /etc/zsh/zprofile 只有註解，這裡補上 Debian 慣例的那一行：
   # 在 sh 模擬下 source /etc/profile，讓工具鏈 PATH 對 zsh 登入 shell 也成立。
@@ -180,7 +243,7 @@ write_files:
       export GOPATH=$HOME/go
       export GOMODCACHE=$HOME/go/pkg/mod
       export GOCACHE=$HOME/.cache/go-build
-      export PATH=$GOROOT/bin:$GOPATH/bin:$HOME/.local/bin:$PATH
+      export PATH=$GOROOT/bin:$GOPATH/bin:$HOME/.local/bin:$PATH@@HOST_GO_PATH@@
       export NVM_DIR=$HOME/.nvm
       [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
       [ -x "$HOME/miniconda3/bin/conda" ] && . "$HOME/miniconda3/etc/profile.d/conda.sh"
@@ -219,6 +282,11 @@ runcmd:
   # 用 /usr/local/bin 的符號連結讓 go 在任何 PATH 下都能用
   - [ln, -sf, /usr/local/go/bin/go, /usr/local/bin/go]
   - [ln, -sf, /usr/local/go/bin/gofmt, /usr/local/bin/gofmt]
+
+  # 宿主 Go 工具以唯讀 virtiofs 掛在 /opt/claude-vm/host-go-bin。
+  # 首次開機先建一次連結；之後每次開機由單元刷新（手動刷新：
+  # systemctl restart claude-vm-host-go-tools）。
+@@HOST_GO_RUNCMD@@
 
   # 把 Go 環境檔放到定位並修正擁有者
   - [bash, -c, "install -d -o @@GUEST_USER@@ -g @@GUEST_USER@@ /home/@@GUEST_USER@@/.config/go"]
