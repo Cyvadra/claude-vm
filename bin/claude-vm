@@ -11,6 +11,14 @@ CONFIG="$ROOT/config.yaml"
 OUT="$ROOT/.state/rendered"
 KEYS="$ROOT/.state/keys"
 LOCK="$ROOT/.state/lock"
+OP_LOCK="$ROOT/.state/op.lock"
+# 首次開機完成後才寫入；只有 gateway 成功切回設定上游才會存在。
+INIT_DIR="$ROOT/.state/initialized"
+# cmd_image 建立新磁碟時寫入，並凍結當下的 config.init.yaml；之後的 render
+# 不得改變一台初始化中 VM 的首次開機上游。沒有 pending 也沒有 marker 的既有
+# 磁碟視為舊版建立的 VM，一律用正常上游。
+PENDING_DIR="$ROOT/.state/pending"
+INIT_TIMEOUT="${CLAUDE_VM_INIT_TIMEOUT:-1800}"
 
 # sudo 的 secure_path 可能把 python3 指向沒有 PyYAML 的直譯器，逐一探測
 pick_python() {
@@ -33,6 +41,34 @@ with_lock() {
   mkdir -p "$(dirname "$LOCK")"
   exec 9>"$LOCK"
   flock -n 9 || die "另一個 claude-vm 正在執行（$LOCK）"
+}
+
+# 變更類命令（image/gateway/vm/...）的互斥鎖；render 另有短鎖 LOCK。
+# 分開兩把鎖，讓等待 cloud-init 時仍可執行 render，同時避免兩個 up
+# 同時下載同一個 .part 或對同一台 VM 併發操作。
+with_op_lock() {
+  [[ -n ${CLAUDE_VM_OP_LOCKED:-} ]] && return 0
+  mkdir -p "$(dirname "$OP_LOCK")"
+  exec 8>"$OP_LOCK"
+  flock -n 8 || die "另一個 claude-vm 作業正在執行（$OP_LOCK）"
+  CLAUDE_VM_OP_LOCKED=1
+}
+
+# 等待 cloud-init 期間放掉作業鎖，讓 stop/destroy/finalize 可以介入；
+# 只在真正切換網關時短暫重新取得。
+release_op_lock() {
+  [[ -n ${CLAUDE_VM_OP_LOCKED:-} ]] || return 0
+  flock -u 8 2>/dev/null || true
+  exec 8>&-
+  CLAUDE_VM_OP_LOCKED=
+}
+
+acquire_op_lock_wait() {
+  [[ -n ${CLAUDE_VM_OP_LOCKED:-} ]] && return 0
+  mkdir -p "$(dirname "$OP_LOCK")"
+  exec 8>"$OP_LOCK"
+  flock -w 120 8 || return 1
+  CLAUDE_VM_OP_LOCKED=1
 }
 
 do_render() { "$PYTHON" "$RENDER" --config "$CONFIG" "$@"; }
@@ -134,6 +170,271 @@ vm_ssh() {
 }
 
 require_rendered() { [[ -d $OUT/shared ]] || die "尚未渲染，先執行：$0 render"; }
+
+# ── 首次開機狀態與網關切換 ──────────────────────────────────────────
+vm_initialized() { [[ -f "$INIT_DIR/$1" ]]; }
+
+vm_running() { virsh domstate "$1" 2>/dev/null | grep -q running; }
+
+mark_initialized() {
+  install -d -m 0755 "$INIT_DIR"
+  printf 'done %s\n' "$(date -u +%FT%TZ)" >"$INIT_DIR/$1"
+  chmod 0644 "$INIT_DIR/$1"
+  if [[ -n ${SUDO_USER:-} ]]; then
+    chown "$SUDO_USER" "$INIT_DIR/$1" 2>/dev/null || true
+  fi
+  rm -rf "${PENDING_DIR:?}/$1"
+}
+
+remove_initialized_marker() { rm -f "$INIT_DIR/$1"; rm -rf "${PENDING_DIR:?}/$1"; }
+
+vm_pending() { [[ -d "$PENDING_DIR/$1" ]]; }
+
+# 新磁碟 = 新客體：清掉舊 marker，並凍結此刻渲染出的首次開機設定。
+start_pending() {
+  local name="$1" init="$OUT/vms/$1/mihomo/config.init.yaml"
+  rm -f "$INIT_DIR/$name"
+  rm -rf "${PENDING_DIR:?}/$name"
+  install -d -m 0700 "$PENDING_DIR/$name"
+  if [[ -f $init ]]; then
+    install -m 0600 "$init" "$PENDING_DIR/$name/config.init.yaml"
+  fi
+}
+
+# 已初始化或舊版 VM → 正常設定；pending 且有凍結的 init 設定 → 用它。
+desired_gateway_src() {
+  if ! vm_initialized "$1" && [[ -f "$PENDING_DIR/$1/config.init.yaml" ]]; then
+    printf '%s' "$PENDING_DIR/$1/config.init.yaml"
+  else
+    printf '%s' "$OUT/vms/$1/mihomo/config.yaml"
+  fi
+}
+
+# 由實際渲染出的 init 設定判斷首次開機模式；不要用當前 shell 環境重算，
+# 否則 gateway/status 顯示的模式可能和真正安裝的設定不一致。
+init_gateway_kind() {
+  if grep -q 'MATCH,DIRECT' "$1" 2>/dev/null; then
+    printf 'direct'
+  else
+    printf 'proxy'
+  fi
+}
+
+# 先寫暫存檔再 mv，避免 mihomo 重啟時讀到半份設定。
+install_gateway_config() {
+  local name="$1" src="$2"
+  local dir="/etc/approx-gateway/$name" dst="/etc/approx-gateway/$name/config.yaml"
+  local tmp="$dst.new.$$"
+  [[ -f $src ]] || die "缺少渲染產物：$src（先執行 $0 render）"
+  install -d -m 0755 "$dir"
+  install -d -m 0700 -o approx-gw -g approx-gw "/var/lib/approx-gateway/$name"
+  install -m 0600 -o approx-gw -g approx-gw "$src" "$tmp"
+  mv -f "$tmp" "$dst"
+}
+
+# 目前安裝的設定是否已與渲染產物相同。
+gateway_config_same() {
+  local name="$1" src="$2"
+  cmp -s "$src" "/etc/approx-gateway/$name/config.yaml"
+}
+
+# 只有設定內容不同或 service 不在執行中才重啟，避免打斷既有連線。
+ensure_gateway_instance() {
+  local name="$1" src="$2"
+  local unit="approx-gateway@$name.service"
+  local restart=0
+  [[ -f $src ]] || die "缺少渲染產物：$src（先執行 $0 render）"
+  gateway_config_same "$name" "$src" || restart=1
+  install_gateway_config "$name" "$src"
+  systemctl enable "$unit" >/dev/null 2>&1 || true
+  if [[ $restart -eq 0 ]] && systemctl is-active --quiet "$unit"; then
+    return 0
+  fi
+  systemctl restart "$unit" || return 1
+  sleep 1
+  systemctl --no-pager --lines=0 status "$unit" >/dev/null || return 1
+  return 0
+}
+
+# 只解析 cloud-init 的 `status:` 行；extended_status 也含 status，不能誤匹配。
+# cloud-init status 以 exit code 表示 done/running/error，SSH 也可能失敗；
+# 一律看輸出，沒有輸出才視為 unknown（SSH 尚未可用）。
+cloud_init_state() {
+  local name="$1" out line
+  out="$(vm_ssh "$name" 'timeout 15 cloud-init status 2>/dev/null' 2>/dev/null)" || true
+  [[ -n $out ]] || { printf 'unknown'; return 0; }
+  line="$(printf '%s\n' "$out" | grep -m1 '^status:' || true)"
+  case "$line" in
+    'status: done')     printf 'done' ;;
+    'status: running')  printf 'running' ;;
+    'status: error')    printf 'error' ;;
+    'status: disabled') printf 'terminal' ;;
+    # not run／not started 在開機早期或階段之間短暫出現，不是失敗。
+    'status: not run'|'status: not started') printf 'pending' ;;
+    *)                  printf 'unknown' ;;
+  esac
+}
+
+# 回傳 0 done / 2 error 或 terminal / 3 未在執行 / 1 timeout。
+wait_cloud_init() {
+  local name="$1" timeout="${2:-$INIT_TIMEOUT}" deadline st
+  deadline=$((SECONDS + timeout))
+  while (( SECONDS < deadline )); do
+    if ! vm_running "$name"; then
+      printf 'error: %s 已不在執行中，停止等待 cloud-init\n' "$name" >&2
+      return 3
+    fi
+    st="$(cloud_init_state "$name")"
+    case "$st" in
+      done) return 0 ;;
+      error|terminal) return 2 ;;
+    esac
+    sleep 10
+  done
+  return 1
+}
+
+# 由宿主在切換後清除；不讓 cloud-init 自己移除，避免逾時時留下「看起來可用」的假象。
+clear_init_warning() {
+  local name="$1"
+  vm_ssh "$name" 'timeout 30 sudo -n bash -s' <<'GUEST' >/dev/null 2>&1
+rm -f /var/lib/claude-vm/initializing /etc/update-motd.d/00-claude-vm-init
+for f in /etc/issue /etc/issue.net; do
+  if [[ -f /var/lib/claude-vm/$(basename "$f").orig ]]; then
+    cp -f "/var/lib/claude-vm/$(basename "$f").orig" "$f"
+  else
+    : > "$f"
+  fi
+done
+if [[ -e /etc/ssh/sshd_config.d/00-claude-vm-init-banner.conf ]]; then
+  rm -f /etc/ssh/sshd_config.d/00-claude-vm-init-banner.conf
+  sshd -t && systemctl try-reload-or-restart ssh
+fi
+GUEST
+}
+
+# 客體佈建腳本成功後留下的標記（見 templates/cloud-init/user-data.yaml.tmpl）。
+vm_provisioned() {
+  local name="$1"
+  vm_ssh "$name" 'test -f /var/lib/claude-vm/provisioned' 2>/dev/null
+}
+
+# 客體真的可用才回傳 0，否則印出單一原因。
+# cloud-init 的 `status: done` 只代表 lifecycle 結束，套件與 Claude 安裝仍可能失敗；
+# 切換網關與寫初始化標記前一律以此為準。
+guest_ready() {
+  local name="$1" shell out
+  if ! out="$(vm_ssh "$name" 'getent passwd "$(id -un)"' 2>/dev/null)" || [[ -z $out ]]; then
+    printf 'SSH 不可用（客體未開機、網路或登入 shell 設定？）：%s\n' "$name" >&2
+    return 1
+  fi
+  shell="$(printf '%s\n' "$out" | cut -d: -f7)"
+  # sshd 已接受登入 shell，但 shell 仍可能指向不存在的路徑而不被登入使用；
+  # 限制字元集，避免把客體內容拼進遠端命令時被解讀。
+  if [[ ! $shell =~ ^/[A-Za-z0-9_./-]+$ ]] || ! vm_ssh "$name" "test -x '$shell'" 2>/dev/null; then
+    printf '登入 shell 不存在或不可執行（%s）：%s\n' "${shell:-空白}" "$name" >&2
+    return 1
+  fi
+  if ! vm_ssh "$name" 'sudo -n true' 2>/dev/null; then
+    printf '客體免密 sudo 不可用：%s\n' "$name" >&2
+    return 1
+  fi
+  if ! out="$(vm_ssh "$name" 'command -v claude && claude --version >/dev/null' 2>/dev/null)" \
+     || [[ -z $out ]]; then
+    printf '客體找不到可執行的 claude：%s\n' "$name" >&2
+    return 1
+  fi
+  # 已初始化或舊版 VM 只重新驗證當下健康；新機器必須有佈建成功標記。
+  if ! vm_initialized "$name" && vm_pending "$name" && ! vm_provisioned "$name"; then
+    printf '缺少客體佈建完成標記（必要安裝可能失敗）：%s\n' "$name" >&2
+    return 1
+  fi
+  return 0
+}
+
+finalize_vm() {
+  local name="$1"
+  local normal="$OUT/vms/$name/mihomo/config.yaml"
+  guest_ready "$name" || return 1
+  ensure_gateway_instance "$name" "$normal" || return 1
+  mark_initialized "$name"
+  if ! clear_init_warning "$name"; then
+    printf '警告：%s 已切回設定上游，但客體登入警告未清除；重跑 claude-vm vm %s 會重試\n' \
+      "$name" "$name" >&2
+  fi
+  return 0
+}
+
+# 開機前決定網關設定；順便處理 marker 遺失與 cloud-init 已完成的情況。
+# 舊版建立、沒有 pending 也沒有 marker 的磁碟：已完成佈建，直接採用為已初始化，
+# 不可切到首次開機設定。
+adopt_legacy() {
+  local name="$1"
+  vm_initialized "$name" && return 0
+  vm_pending "$name" && return 1
+  info "$name: 舊版建立的 VM，採用為已初始化（正常上游）"
+  mark_initialized "$name"
+}
+
+prepare_vm_gateway() {
+  local name="$1" state
+  adopt_legacy "$name" || true
+  if vm_initialized "$name"; then
+    ensure_gateway_instance "$name" "$OUT/vms/$name/mihomo/config.yaml" \
+      || die "$name: 無法安裝正常網關設定"
+    return 0
+  fi
+  if vm_running "$name"; then
+    state="$(cloud_init_state "$name")"
+    case "$state" in
+      done)
+        info "$name: cloud-init 已完成，補切回設定上游"
+        finalize_vm "$name" || die "$name: 客體未通過就緒檢查，或切回設定上游失敗"
+        return 0 ;;
+      error|terminal)
+        printf '  \033[31m✗\033[0m %s cloud-init 狀態為 %s；保留初始化設定與登入警告\n' \
+          "$name" "$state" >&2
+        printf '  診斷：cloud-init status --long；修復後執行 claude-vm finalize %s --force\n' \
+          "$name" >&2
+        ensure_gateway_instance "$name" "$(desired_gateway_src "$name")" \
+          || die "$name: 無法安裝初始化網關設定"
+        return 0 ;;
+    esac
+  fi
+  ensure_gateway_instance "$name" "$(desired_gateway_src "$name")" \
+    || die "$name: 無法安裝初始化網關設定"
+}
+
+# marker 遺失但 VM 已在執行且 cloud-init 已完成：補切回正常上游，避免把
+# 已裝好的機器切到 config.init.yaml。回傳 0 表示已處理，呼叫端可跳過安裝。
+maybe_finalize_running() {
+  local name="$1"
+  adopt_legacy "$name" || true
+  if vm_initialized "$name"; then return 1; fi
+  if ! vm_running "$name"; then return 1; fi
+  if [[ "$(cloud_init_state "$name")" != done ]]; then return 1; fi
+  info "$name: cloud-init 已完成，補切回設定上游"
+  finalize_vm "$name" || die "$name: 客體未通過就緒檢查，或切回設定上游失敗"
+  return 0
+}
+
+# 逾時有兩種：cloud-init 真的還在跑，或 SSH 根本查不到狀態（例如登入 shell
+# 設錯）。混在一起會讓人誤以為只要繼續等。
+report_init_timeout() {
+  local name="$1" state ip
+  state="$(cloud_init_state "$name")"
+  if [[ $state == running ]]; then
+    printf '逾時：%s 的 cloud-init 仍在執行；保留初始化設定與登入警告。\n' "$name" >&2
+    printf '  重跑 claude-vm vm %s 會繼續等待，或從 console 追蹤進度。\n' "$name" >&2
+    return 0
+  fi
+  printf '逾時：%s 無法透過 SSH 查詢 cloud-init（%s）；保留初始化設定與登入警告。\n' \
+    "$name" "${state:-unknown}" >&2
+  printf '  檢查客體登入 shell 與網路後再重跑；專用金鑰登入：\n' >&2
+  ip="$(vm_ip "$name")"
+  printf '  ssh -i %s/%s -o IdentitiesOnly=yes -o UserKnownHostsFile=%s/%s.known_hosts %s@%s\n' \
+    "$KEYS" "$name" "$KEYS" "$name" "$GUEST_USER" "${ip:-<ip>}" >&2
+}
 
 # ── init ────────────────────────────────────────────────────────────
 cmd_init() {
@@ -241,19 +542,22 @@ print(' '.join(sorted(set(bad))))
 }
 
 # ── render ──────────────────────────────────────────────────────────
-cmd_render() { load_global; with_lock; do_render "$@"; }
+# 鎖只在 render 期間持有；放到 subshell，避免 wait/up 長時間佔用鎖。
+# 併發的 up/vm/destroy 仍不支援；flock 只保護渲染產物。
+cmd_render() { load_global; ( with_lock; do_render "$@" ); }
 
 # ── ls ──────────────────────────────────────────────────────────────
 cmd_ls() {
   load_global
-  printf '%-16s %-10s %-14s %-12s %s\n' "NAME" "STATE" "IP" "VCPU/RAM" "UPSTREAM"
-  local name dom ip
+  printf '%-16s %-10s %-14s %-12s %-6s %s\n' "NAME" "STATE" "IP" "VCPU/RAM" "READY" "UPSTREAM"
+  local name dom ip ready
   for name in $(vm_names); do
     load_vm "$name"
     dom="$(virsh domstate "$name" 2>/dev/null | head -1 || true)"
     ip="$(vm_ip "$name")"
-    printf '%-16s %-10s %-14s %-12s %s\n' \
-      "$name" "${dom:--}" "${ip:--}" "${VCPU}c/${MEM_GB}G" "$UPSTREAM_HOST:$UPSTREAM_PORT"
+    if vm_initialized "$name"; then ready=ready; else ready=init; fi
+    printf '%-16s %-10s %-14s %-12s %-6s %s\n' \
+      "$name" "${dom:--}" "${ip:--}" "${VCPU}c/${MEM_GB}G" "$ready" "$UPSTREAM_HOST:$UPSTREAM_PORT"
   done
 }
 
@@ -261,6 +565,7 @@ cmd_ls() {
 cmd_image() {
   load_global
   require_root image
+  with_op_lock
   local cache="$DISK_DIR/cache"
   local base="$cache/$(basename "$IMAGE_URL")"
   mkdir -p "$cache" "$DISK_DIR"
@@ -282,6 +587,7 @@ cmd_image() {
     else
       info "$name: 建立 ${DISK_SIZE_GB}G 稀疏 qcow2"
       qemu-img create -f qcow2 -F qcow2 -b "$base" "$DISK_PATH" "${DISK_SIZE_GB}G"
+      start_pending "$name"
     fi
   done
 }
@@ -290,6 +596,7 @@ cmd_image() {
 cmd_network() {
   load_global
   require_root network
+  with_op_lock
   require_rendered
 
   if virsh net-info "$NET_NAME" >/dev/null 2>&1; then
@@ -353,6 +660,7 @@ cmd_gateway() {
   load_global
   require_root gateway
   require_rendered
+  with_op_lock
 
   id approx-gw >/dev/null 2>&1 || {
     info "建立系統使用者 approx-gw"
@@ -382,29 +690,42 @@ cmd_gateway() {
   systemctl enable approx-gateway-net.service
   systemctl restart approx-gateway-net.service
 
-  local name
-  for name in "$@"; do
-    [[ $name == --all ]] && continue
+  local -a targets=()
+  local name src a
+  for a in "$@"; do
+    if [[ $a == --all ]]; then
+      targets+=($(vm_names))
+    else
+      targets+=("$a")
+    fi
+  done
+  for name in "${targets[@]}"; do
     load_vm "$name"
     info "安裝網關實例：$name"
-    install -d -m 0755 "/etc/approx-gateway/$name"
-    install -d -m 0700 -o approx-gw -g approx-gw "/var/lib/approx-gateway/$name"
-    install -m 0600 -o approx-gw -g approx-gw "$OUT/vms/$name/mihomo/config.yaml" \
-            "/etc/approx-gateway/$name/config.yaml"
-    systemctl enable "approx-gateway@$name.service"
-    systemctl restart "approx-gateway@$name.service"
-    sleep 1
-    systemctl --no-pager --lines=0 status "approx-gateway@$name.service" >/dev/null \
+    maybe_finalize_running "$name" && continue
+    src="$(desired_gateway_src "$name")"
+    ensure_gateway_instance "$name" "$src" \
       || die "$name: approx-gateway@$name 啟動失敗"
+    if ! vm_initialized "$name" && [[ $src == */config.init.yaml ]]; then
+      case "$(init_gateway_kind "$src")" in
+        proxy)  printf '  \033[33m!\033[0m %s 尚未完成初始化：使用啟動 shell 的代理\n' "$name" ;;
+        direct) printf '  \033[33m!\033[0m %s 尚未完成初始化：--direct-init 直連（使用宿主真實出口）\n' "$name" ;;
+      esac
+    fi
   done
 }
 
 # ── vm ──────────────────────────────────────────────────────────────
-cmd_vm() {
-  load_global
-  require_root vm
-  require_rendered
-  local name="$1" redefine="${2:-}"
+cmd_vm_boot() {
+  local name="" redefine=0 a
+  for a in "$@"; do
+    case "$a" in
+      --redefine) redefine=1 ;;
+      -*) die "未知選項：$a" ;;
+      *) name="$a" ;;
+    esac
+  done
+  name="$(resolve_vm "$name")"
   load_vm "$name"
 
   info "產生 cloud-init seed：$name"
@@ -419,7 +740,7 @@ cmd_vm() {
     sed "s/$VM_MAC/$boot_mac/g" "$domain_xml" >"$random_xml"
     domain_xml="$random_xml"
     info "$name: 初始化使用隨機 MAC $boot_mac"
-  elif [[ $VM_MAC_MODE == random && $redefine == --redefine ]]; then
+  elif [[ $VM_MAC_MODE == random && $redefine -eq 1 ]]; then
     # 強制重定義也必須保留初始化時的 MAC，不能把 placeholder 寫回去。
     local existing_mac
     existing_mac="$(virsh dumpxml "$VM_NAME" | sed -n "s/.*<mac address=['\"]\([^'\"]*\)['\"].*/\1/p" | head -1)"
@@ -431,7 +752,7 @@ cmd_vm() {
   fi
 
   if virsh dominfo "$VM_NAME" >/dev/null 2>&1; then
-    if [[ $redefine == --redefine ]]; then
+    if [[ $redefine -eq 1 ]]; then
       info "重新定義 domain：$VM_NAME"
       virsh define "$domain_xml" >/dev/null
     else
@@ -443,6 +764,8 @@ cmd_vm() {
   fi
   [[ -z $random_xml ]] || rm -f "$random_xml"
 
+  prepare_vm_gateway "$name"
+
   if virsh domstate "$VM_NAME" | grep -q running; then
     info "VM 已在運行"
   else
@@ -451,18 +774,150 @@ cmd_vm() {
   fi
 
   echo
-  echo "首次開機 cloud-init 需下載套件與安裝 Claude Code，約 3-8 分鐘。"
+  if vm_initialized "$name"; then
+    echo "VM 已初始化完成。"
+  else
+    echo "首次開機 cloud-init 需下載套件與安裝 Claude Code，約 3-8 分鐘。"
+    echo "初始化期間請勿使用此 VM；登入會顯示警告。"
+  fi
   echo "追蹤進度：  sudo virsh console $VM_NAME      （Ctrl+] 離開）"
   echo "或從宿主：  ssh -i $KEYS/$name -o UserKnownHostsFile=$KEYS/$name.known_hosts $GUEST_USER@${VM_IP}"
 }
 
+cmd_vm_wait() {
+  local name="$1" rc=0
+  if vm_initialized "$name"; then
+    clear_init_warning "$name" || true
+    return 0
+  fi
+  info "等待 cloud-init 完成：$name（最多 ${INIT_TIMEOUT}s）"
+  release_op_lock
+  wait_cloud_init "$name" "$INIT_TIMEOUT" || rc=$?
+  case "$rc" in
+    0)
+      acquire_op_lock_wait \
+        || { printf 'error: 無法取得作業鎖，未切換 %s\n' "$name" >&2; return 1; }
+      if vm_initialized "$name"; then info "$name: 已由其他作業完成初始化"; return 0; fi
+      finalize_vm "$name" \
+        || { printf 'error: %s 客體未通過就緒檢查，或切回設定上游失敗\n' "$name" >&2; return 1; }
+      info "$name: 初始化完成，已切回設定上游" ;;
+    2)
+      printf 'error: %s cloud-init 回報錯誤或停用；保留初始化設定與登入警告。\n' "$name" >&2
+      printf '  診斷：cloud-init status --long；/var/log/cloud-init-output.log\n' >&2
+      printf '  修復後：claude-vm finalize %s --force\n' "$name" >&2
+      return 1 ;;
+    3)
+      printf 'error: %s 已停止或未在執行；保留初始化設定與登入警告。\n' "$name" >&2
+      printf '  重跑 claude-vm vm %s 會繼續等待。\n' "$name" >&2
+      return 1 ;;
+    *)
+      report_init_timeout "$name"
+      return 1 ;;
+  esac
+  return 0
+}
+
+# 同時輪詢多台；各自獨立 deadline，done 即切換，不讓一台卡住其他台。
+wait_pending_init() {
+  local -a pending=("$@") next=() failed=()
+  local -A deadline=()
+  local name st
+  for name in "${pending[@]}"; do
+    deadline[$name]=$((SECONDS + INIT_TIMEOUT))
+  done
+  while [[ ${#pending[@]} -gt 0 ]]; do
+    next=()
+    for name in "${pending[@]}"; do
+      if ! vm_running "$name"; then
+        printf 'error: %s 已停止或未在執行；停止等待。\n' "$name" >&2
+        failed+=("$name")
+        continue
+      fi
+      st="$(cloud_init_state "$name")"
+      case "$st" in
+        done)
+          if ! acquire_op_lock_wait; then
+            printf 'error: 無法取得作業鎖，未切換 %s\n' "$name" >&2
+            failed+=("$name")
+          elif vm_initialized "$name"; then
+            info "$name: 已由其他作業完成初始化"
+          elif finalize_vm "$name"; then
+            info "$name: 初始化完成，已切回設定上游"
+          else
+            printf 'error: %s 客體未通過就緒檢查，或切回設定上游失敗\n' "$name" >&2
+            failed+=("$name")
+          fi ;;
+        error|terminal)
+          printf 'error: %s cloud-init 狀態為 %s；保留初始化設定與登入警告。\n' \
+            "$name" "$st" >&2
+          printf '  修復後：claude-vm finalize %s --force\n' "$name" >&2
+          failed+=("$name") ;;
+        *)
+          if vm_initialized "$name"; then
+            info "$name: 已由其他作業完成初始化"
+          elif (( SECONDS >= deadline[$name] )); then
+            report_init_timeout "$name"
+            failed+=("$name")
+          else
+            next+=("$name")
+          fi ;;
+      esac
+    done
+    pending=("${next[@]}")
+    release_op_lock
+    if [[ ${#pending[@]} -gt 0 ]]; then
+      sleep 10
+    fi
+  done
+  if [[ ${#failed[@]} -gt 0 ]]; then
+    printf 'error: 未完成：%s（可重跑 claude-vm vm <name>）\n' "${failed[*]}" >&2
+    return 1
+  fi
+  return 0
+}
+
+cmd_vm() {
+  load_global
+  require_root vm
+  require_rendered
+  with_op_lock
+  local name="" redefine=0 wait=1 a
+  for a in "$@"; do
+    case "$a" in
+      --redefine) redefine=1 ;;
+      --no-wait) wait=0 ;;
+      -*) die "未知選項：$a" ;;
+      *) [[ -z $name ]] || die "只接受一個 VM 名稱"; name="$a" ;;
+    esac
+  done
+  name="$(resolve_vm "$name")"
+  if [[ $redefine -eq 1 ]]; then
+    cmd_vm_boot "$name" --redefine
+  else
+    cmd_vm_boot "$name"
+  fi
+  if [[ $wait -eq 1 ]]; then
+    cmd_vm_wait "$name"
+  fi
+}
+
 cmd_up() {
-  local names=("$@") name
+  local wait=1 a name
+  local -a names=() expand=() pending=()
+  for a in "$@"; do
+    case "$a" in
+      --no-wait) wait=0 ;;
+      --direct-init) export CLAUDE_VM_INIT_DIRECT=1 ;;
+      -*) die "未知選項：$a" ;;
+      *) names+=("$a") ;;
+    esac
+  done
+  require_root up
+  with_op_lock
   cmd_render
   if [[ ${#names[@]} -eq 0 ]]; then
     names=(--all)
   fi
-  local expand=()
   for name in "${names[@]}"; do
     if [[ $name == --all ]]; then
       expand+=($(vm_names))
@@ -473,9 +928,16 @@ cmd_up() {
   cmd_image "${expand[@]}"
   cmd_network
   cmd_gateway "${expand[@]}"
+  # 先全部開機，再一起等待；一台卡住不延後其他台的切換。
   for name in "${expand[@]}"; do
-    cmd_vm "$name"
+    cmd_vm_boot "$name"
+    vm_initialized "$name" || pending+=("$name")
   done
+  release_op_lock
+  if [[ $wait -eq 1 && ${#pending[@]} -gt 0 ]]; then
+    wait_pending_init "${pending[@]}" || return 1
+  fi
+  return 0
 }
 
 # ── 生命週期 ────────────────────────────────────────────────────────
@@ -492,19 +954,55 @@ cmd_status() {
     printf '%-14s %s\n' "nft:" "-"
   fi
   echo
-  local name
+  local name phase src
   for name in $(vm_names); do
-    printf '%-14s dom=%s gw=%s ip=%s\n' "$name" \
+    load_vm "$name"
+    if vm_initialized "$name"; then
+      phase=ready
+    else
+      src="$(desired_gateway_src "$name")"
+      if [[ $src == */config.init.yaml ]]; then
+        phase="init($(init_gateway_kind "$src"))"
+      else
+        phase="init(same)"
+      fi
+    fi
+    printf '%-14s dom=%s gw=%s phase=%s ip=%s\n' "$name" \
       "$(virsh domstate "$name" 2>/dev/null | head -1 || echo -)" \
       "$(systemctl is-active "approx-gateway@$name.service" 2>/dev/null || true)" \
+      "$phase" \
       "$(vm_ip "$name" || true)"
   done
 }
 
-cmd_start()   { load_global; require_root start;   local n; n="$(resolve_vm "${1:-}")"; load_vm "$n"; virsh start "$VM_NAME"; }
+cmd_start() {
+  load_global
+  require_root start
+  with_op_lock
+  local name="" wait=1 a
+  for a in "$@"; do
+    case "$a" in
+      --no-wait) wait=0 ;;
+      -*) die "未知選項：$a" ;;
+      *) [[ -z $name ]] || die "只接受一個 VM 名稱"; name="$a" ;;
+    esac
+  done
+  name="$(resolve_vm "$name")"
+  load_vm "$name"
+  prepare_vm_gateway "$name"
+  if vm_running "$VM_NAME"; then
+    info "VM 已在運行：$VM_NAME"
+  else
+    virsh start "$VM_NAME"
+  fi
+  if [[ $wait -eq 1 ]]; then
+    cmd_vm_wait "$name"
+  fi
+}
 cmd_stop() {
   load_global
   require_root stop "$@"
+  with_op_lock
   local n selected
   selected="$(resolve_vm_patterns "$@")"
   while IFS= read -r n; do
@@ -525,6 +1023,7 @@ cmd_sshkey() {
 cmd_destroy() {
   load_global
   require_root destroy
+  with_op_lock
   local name="${1:-}" purge=0
   if [[ ${1:-} == --purge ]]; then
     purge=1; name="${2:-}"
@@ -558,6 +1057,7 @@ cmd_destroy() {
 
   rm -f "$SEED_PATH"
   if [[ $purge -eq 1 ]]; then
+    remove_initialized_marker "$name"
     rm -f "$DISK_PATH"
     rm -f "$KEYS/$name" "$KEYS/$name.pub" "$KEYS/$name.known_hosts"
     info "磁碟與金鑰已刪除：$DISK_PATH"
@@ -566,9 +1066,42 @@ cmd_destroy() {
   fi
 }
 
+# cloud-init 失敗或逾時後的手動逃生口：切回正常上游、寫 marker、清警告。
+# --force 只略過 cloud-init 生命周期狀態；客體就緒檢查不能略過。
+cmd_finalize() {
+  load_global
+  require_root finalize
+  require_rendered
+  with_op_lock
+  local force=0 a name state
+  local -a names=()
+  for a in "$@"; do
+    case "$a" in
+      --force) force=1 ;;
+      -*) die "未知選項：$a" ;;
+      *) names+=("$a") ;;
+    esac
+  done
+  if [[ ${#names[@]} -eq 0 ]]; then
+    names=("$(resolve_vm)")
+  fi
+  for name in "${names[@]}"; do
+    load_vm "$name"
+    if ! vm_initialized "$name" && [[ $force -eq 0 ]]; then
+      state="$(cloud_init_state "$name")"
+      if [[ $state != done ]]; then
+        die "$name: cloud-init 狀態為 $state，尚未完成；確定要強制切換請加 --force"
+      fi
+    fi
+    info "切回設定上游：$name"
+    finalize_vm "$name" || die "$name: 客體未通過就緒檢查，或切回設定上游失敗"
+  done
+}
+
 cmd_teardown() {
   load_global
   require_root teardown
+  with_op_lock
   local name
   for name in $(vm_names); do
     systemctl disable --now "approx-gateway@$name.service" 2>/dev/null || true
@@ -973,6 +1506,7 @@ cmd_audit() {
 cmd_reset() {
   require_root reset
   load_global
+  with_op_lock
   local name="" yes=0 rotate=0 scrub_git=0 a ans
   for a in "$@"; do
     case "$a" in
@@ -1052,17 +1586,24 @@ commands:
   image <name...|--all>   下載映像並建立 qcow2
   network                 建立 libvirt 網路（全域）
   gateway <name...|--all> 安裝並啟動網關實例
-  vm <name> [--redefine]  cloud-init seed + 定義並啟動 VM
-  up [name...|--all]      render → image → network → gateway → vm
-  status                  全域與各台狀態
-  start/console [name]
+  vm <name> [--redefine] [--no-wait]
+                          首次開機使用啟動 shell 的代理（或直連），完成後自動切回設定上游
+  up [name...|--all] [--no-wait] [--direct-init]
+                          render → image → network → gateway → vm；首次會等待 cloud-init
+                          無 shell 代理時首次開機走設定上游；--direct-init 才直連
+  status                  全域與各台狀態（含 ready/init）
+  start [name] [--no-wait]
+                          依初始化狀態啟動；預設等待 cloud-init 完成後切回設定上游
+  console [name]
   stop [name|pattern...|all|--all]  pattern 請引用，例如 'claude-vm-*' 或 '*'
   sshkey [name]           印出該台客體自己產生的 SSH 公鑰
   verify [name...]        部署後驗證（含跨 VM 差異檢查）
   audit [name...]         身分盤點：指紋、跨 VM 重複、宿主與掛載污染（只讀）
   reset [name] [--yes] [--rotate-ssh] [--scrub-git]
                           淨化客體身分狀態，回到「從未登入」
-  destroy <name> [--purge]  只拆該台
+  finalize <name...> [--force]
+                          手動切回設定上游並清除登入警告（cloud-init 失敗後的逃生口）
+  destroy <name> [--purge]  只拆該台；--purge 一併刪除初始化標記與磁碟
   teardown                拆除全域層（網路、網關、nft）
 USAGE
 }
@@ -1088,6 +1629,7 @@ main() {
     verify) cmd_verify "$@" ;;
     audit) cmd_audit "$@" ;;
     reset) cmd_reset "$@" ;;
+    finalize) cmd_finalize "$@" ;;
     destroy) cmd_destroy "$@" ;;
     teardown) cmd_teardown "$@" ;;
     help|-h|--help) cmd_help ;;

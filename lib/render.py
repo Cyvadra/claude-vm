@@ -34,6 +34,11 @@ TAG_SAFE = re.compile(r"[^a-z0-9]+")
 
 PROXY_SCHEMES = {"http": "http", "https": "http", "socks5": "socks5", "socks5h": "socks5"}
 
+# 首次開機要繼承的宿主 shell 代理變數，依序取第一個有效的。
+# no_proxy 不參與：VM 只有單一上游，不是逐目的地直連。
+PROXY_ENV_KEYS = ("all_proxy", "https_proxy", "http_proxy")
+INIT_DIRECT_ENV = "CLAUDE_VM_INIT_DIRECT"
+
 # 需要在客體重現的 Go 環境鍵。
 # 排除 GOROOT/GOPATH/GOCACHE/GOMODCACHE/GOENV 等由 $HOME 推導的路徑——
 # 客體的家目錄不同，這些交給 profile.d 與掛載點處理。
@@ -101,6 +106,15 @@ class ConfigError(Exception):
 def require(cond: bool, msg: str) -> None:
     if not cond:
         raise ConfigError(msg)
+
+
+# 客體只安裝 bash 與 zsh；登入 shell 必須是客體真實存在、sshd 接受的路徑。
+GUEST_SHELLS = ("/bin/bash", "/usr/bin/bash", "/bin/zsh", "/usr/bin/zsh")
+
+
+def validate_guest_shell(shell: str) -> None:
+    require(shell in GUEST_SHELLS,
+            f"guest.shell 只支援 {'、'.join(GUEST_SHELLS)}：{shell}")
 
 
 def validate_timezone(tz: str, where: str) -> None:
@@ -234,16 +248,27 @@ def normalise(cfg: dict) -> dict:
 
 def parse_upstream(url: str) -> dict:
     """把上游代理位址解析成 mihomo 的 proxy 條目。"""
-    u = urlparse(url)
+    try:
+        u = urlparse(url)
+    except ValueError as exc:
+        # urlparse 對畸形位址（例如未閉合的 IPv6 括號）丟 ValueError；統一轉成
+        # 設定錯誤，免得 shell 裡的無效代理讓 render 直接 traceback。
+        raise ConfigError(f"upstream 位址無效：{url}") from exc
     require(u.scheme in PROXY_SCHEMES,
             f"upstream 只支援 {sorted(PROXY_SCHEMES)}，收到 {u.scheme!r}（{url}）")
-    require(bool(u.hostname), f"upstream 缺少主機名：{url}")
-    require(u.port is not None, f"upstream 缺少埠號：{url}")
+    try:
+        host, port = u.hostname, u.port
+    except ValueError as exc:
+        # .hostname/.port 對畸形位址（例如非數字埠）丟 ValueError；統一轉成
+        # 設定錯誤，免得 shell 裡的無效 http_proxy 讓 render 直接 traceback。
+        raise ConfigError(f"upstream 位址無效：{url}") from exc
+    require(bool(host), f"upstream 缺少主機名：{url}")
+    require(port is not None, f"upstream 缺少埠號：{url}")
     entry = {
         "name": "UPSTREAM",
         "type": PROXY_SCHEMES[u.scheme],
-        "server": u.hostname,
-        "port": int(u.port),
+        "server": host,
+        "port": int(port),
     }
     if u.username:
         entry["username"] = unquote(u.username)
@@ -251,6 +276,70 @@ def parse_upstream(url: str) -> dict:
     # HTTP 代理不支援 UDP；socks5 若上游支援才開啟
     entry["udp"] = PROXY_SCHEMES[u.scheme] == "socks5"
     return entry
+
+
+def redact_proxy(url: str) -> str:
+    """隱藏 userinfo，避免代理帳密出現在警告或 --check 輸出。
+
+    scheme://user:pass@host 與訊息中嵌入的無 scheme user:pass@host 都要處理；
+    後者不能只錨定字串開頭，否則錯誤訊息中段的帳密會漏出。
+    """
+    text = str(url)
+    text = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^/@\s]+@", r"\1***@", text)
+    # userinfo 字元類排除引號、括號與空白，避免從錯誤訊息中的引號一路吃到
+    # 真正的帳密，把前後文一起紅不掉。
+    return re.sub(r"(?<!\w)[^\s/@:'\"()\[\]（）]+:[^/\s@]*@", "***@", text)
+
+
+def detect_shell_proxy(environ=None, warn: bool = True) -> str | None:
+    """從呼叫 claude-vm 的宿主 shell 取預設代理。
+
+    同一名稱小寫優先於大寫；依 all_proxy → https_proxy → http_proxy 取第一個
+    可解析的值。無效值只警告並跳過，不能讓渲染失敗。warn=False 供
+    --env／--check 這類會頻繁呼叫的路徑使用，避免每次執行都重複警告。
+    """
+    env = os.environ if environ is None else environ
+
+    def get(name: str) -> str:
+        for key in (name, name.upper()):
+            val = str(env.get(key, "") or "").strip()
+            if val:
+                return val
+        return ""
+
+    for name in PROXY_ENV_KEYS:
+        raw = get(name)
+        if not raw:
+            continue
+        url = raw if "://" in raw else f"http://{raw}"
+        try:
+            parse_upstream(url)
+        except ConfigError as exc:
+            if warn:
+                print(f"warning: 忽略無效的 {name}（{redact_proxy(raw)}）："
+                      f"{redact_proxy(str(exc))}", file=sys.stderr)
+            continue
+        return url
+    return None
+
+
+def init_gateway_mode(vm: dict, environ=None, warn: bool = True) -> tuple[str, str | None] | None:
+    """首次開機的閘道模式。
+
+    回傳 ("proxy", url) / ("direct", None)；若繼承的代理與該台正常上游相同，
+    回傳 None（不需要另一份設定）。沒有可用 shell 代理時 fail closed：使用正常
+    上游（None）；只有明確設定 CLAUDE_VM_INIT_DIRECT=1（up/render --direct-init）
+    才直連，因為直連會暴露宿主真實出口。
+    """
+    env = os.environ if environ is None else environ
+    proxy = detect_shell_proxy(environ, warn=warn)
+    if proxy is None:
+        if str(env.get(INIT_DIRECT_ENV, "")).strip() == "1":
+            return ("direct", None)
+        return None
+    if parse_upstream(proxy) == parse_upstream(vm["upstream"]):
+        return None
+    return ("proxy", proxy)
 
 
 def check_mount_allowed(source: Path, where: str) -> None:
@@ -315,10 +404,9 @@ def validate(cfg: dict) -> None:
 
     require(int(guest["uid"]) > 0, "guest.uid 不可為 0（root）")
     shell = str(guest.get("shell", "/bin/bash"))
-    require(shell.startswith("/"), f"guest.shell 必須是絕對路徑：{shell}")
-    # 客體只安裝 bash 與 zsh；其他 shell 會讓 sshd 拒絕登入。
-    require(Path(shell).name in ("bash", "zsh"),
-            f"guest.shell 只支援 bash 或 zsh：{shell}")
+    # 客體只安裝 bash 與 zsh；其他 shell（或客體沒有的路徑）會讓 sshd 拒絕登入。
+    # 只接受已知存在的真實路徑，避免打錯字把機器鎖在門外。
+    validate_guest_shell(shell)
     # 全域值是預設；每台可覆寫（normalise 已把實際值放進 vm["timezone"]）
     validate_timezone(str(guest.get("timezone", "UTC")), "guest.timezone")
 
@@ -653,13 +741,15 @@ def chown_cmd(mounts: list[dict], guest_user: str) -> str:
     return f"find {home} -xdev {prune} -o -exec chown {guest_user}:{guest_user} {{}} +"
 
 
-def build_gateway_config(cfg: dict, vm: dict) -> dict:
+def build_gateway_config(cfg: dict, vm: dict, upstream: str | None = None,
+                         direct: bool = False) -> dict:
     """該台 VM 的網關設定：TPROXY 入口 + 單一上游代理。
 
     沒有分流規則——上游是單節點直通，本專案選擇全量走節點。
+    direct=True 供首次開機且宿主 shell 沒有可用代理時使用：不設上游，
+    規則改為 MATCH,DIRECT。
     """
     gw = cfg["gateway"]
-    upstream = parse_upstream(vm["upstream"])
     ports = vm["ports"]
     dns: dict = {
         "enable": True,
@@ -671,7 +761,7 @@ def build_gateway_config(cfg: dict, vm: dict) -> dict:
         # 上游代理自身的主機名必須直連解析，不能遞迴依賴自己
         "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
     }
-    return {
+    config = {
         "mixed-port": 0,
         "tproxy-port": ports["tproxy"],
         # TCP 走 REDIRECT：mihomo 的 tproxy 監聽器綁在 IPv6 雙棧 socket 上，
@@ -685,9 +775,13 @@ def build_gateway_config(cfg: dict, vm: dict) -> dict:
         "mode": "rule",
         "log-level": "info",
         "dns": dns,
-        "proxies": [upstream],
-        "rules": ["MATCH,UPSTREAM"],
     }
+    if direct:
+        config["rules"] = ["MATCH,DIRECT"]
+    else:
+        config["proxies"] = [parse_upstream(upstream or vm["upstream"])]
+        config["rules"] = ["MATCH,UPSTREAM"]
+    return config
 
 
 def nft_fragments(cfg: dict) -> dict[str, str]:
@@ -837,7 +931,25 @@ def render_shared(cfg: dict, out: Path) -> None:
     os.chmod(dest / "systemd" / "approx-gateway-net", 0o755)
 
 
-def render_vm(cfg: dict, vm: dict, out: Path) -> None:
+def write_gateway_files(cfg: dict, vm: dict, dest: Path, environ=None) -> None:
+    """寫出正常上游設定；首次開機需要不同上游（或直連）時再寫 config.init.yaml。"""
+    write(dest / "config.yaml",
+          yaml.safe_dump(build_gateway_config(cfg, vm), sort_keys=False, allow_unicode=True),
+          0o600)
+    mode = init_gateway_mode(vm, environ)
+    if mode is None:
+        # shell 代理與正常上游相同：清掉上一次 render 留下的 init 設定，
+        # 否則舊代理仍會被當成首次開機上游。
+        (dest / "config.init.yaml").unlink(missing_ok=True)
+        return
+    kind, upstream = mode
+    init_cfg = (build_gateway_config(cfg, vm, direct=True) if kind == "direct"
+                else build_gateway_config(cfg, vm, upstream=upstream))
+    write(dest / "config.init.yaml",
+          yaml.safe_dump(init_cfg, sort_keys=False, allow_unicode=True), 0o600)
+
+
+def render_vm(cfg: dict, vm: dict, out: Path, environ=None) -> None:
     dest = scope_out(out, vm["name"])
     values = {**global_values(cfg), **vm_values(cfg, vm)}
     for src, dst, mode in [
@@ -846,8 +958,7 @@ def render_vm(cfg: dict, vm: dict, out: Path) -> None:
         ("cloud-init/meta-data.tmpl", "cloud-init/meta-data", 0o644),
     ]:
         write(dest / dst, render(TEMPLATES / src, values), mode)
-    write(dest / "mihomo" / "config.yaml",
-          yaml.safe_dump(build_gateway_config(cfg, vm), sort_keys=False, allow_unicode=True), 0o600)
+    write_gateway_files(cfg, vm, dest / "mihomo", environ)
 
 
 def env_values(cfg: dict, scope: str | None) -> dict[str, str]:
@@ -926,12 +1037,19 @@ def main() -> int:
                   f"{len(cfg['gateway']['host_services'])} host services")
             for vm in cfg["vms"]:
                 up = parse_upstream(vm["upstream"])
+                mode = init_gateway_mode(vm, warn=False)
+                if mode is None:
+                    init_s = "same"
+                elif mode[0] == "direct":
+                    init_s = "direct"
+                else:
+                    init_s = f"proxy:{redact_proxy(mode[1])}"
                 print(f"  {vm['name']}: {vm['ip']} mac={vm['mac']} tz={vm['timezone']} "
                       f"ports={vm['ports']['redir']}/{vm['ports']['tproxy']}/{vm['ports']['dns']} "
-                      f"upstream={up['type']}://{up['server']}:{up['port']}")
+                      f"upstream={up['type']}://{up['server']}:{up['port']} init={init_s}")
             return 0
     except (ConfigError, yaml.YAMLError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {redact_proxy(str(exc))}", file=sys.stderr)
         return 1
 
     out = Path(args.out)
@@ -948,7 +1066,7 @@ def main() -> int:
             require(vm is not None, f"找不到 VM：{args.only}")
             render_vm(cfg, vm, out)
     except ConfigError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {redact_proxy(str(exc))}", file=sys.stderr)
         return 1
 
     # sudo 下渲染的產物會是 root 擁有，非特權指令之後讀不到

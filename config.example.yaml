@@ -24,7 +24,10 @@ network:
   host_lan: 192.168.1.0/24
 
 gateway:
-  # 全域預設，可被每台 VM 的 upstream 覆寫。
+  # 穩定狀態的出口，可被每台 VM 的 upstream 覆寫。
+  # 首次開機（cloud-init）不使用這裡的上游，而是繼承執行 sudo bin/claude-vm 的
+  # shell 的 all_proxy／https_proxy／http_proxy；三者都沒有時直連。
+  # cloud-init 完成後由宿主自動切回這個上游（D20）。
   # 支援 http:// 與 socks5://，可帶帳密：http://user:pass@host:port
   # 注意：approx 的 listener 是「單節點直通」，不含分流規則。
   # 本專案不做國內外分流，全量走節點。
@@ -52,8 +55,9 @@ guest:
   user: claude
   # 必須與宿主檔案擁有者一致，virtiofs 的 passthrough 模式才能正確映射
   uid: 1000
-  # 登入 shell。只支援 bash 與 zsh；zsh 會一併安裝並補上
-  # /etc/zsh/zprofile，讓 /etc/profile.d 的工具鏈 PATH 生效。
+  # 登入 shell。只接受 /bin/bash、/usr/bin/bash、/bin/zsh、/usr/bin/zsh；
+  # zsh 會一併安裝並補上 /etc/zsh/zprofile，讓 /etc/profile.d 的工具鏈 PATH 生效。
+  # 指定 shell 若未安裝，佈建會失敗並保留 bash 登入，不會把機器鎖在門外。
   shell: /bin/bash
   # 全域預設時區，可被每台 VM 的 timezone 覆寫。
   # 需存在於 tzdata；建議與該台出口 IP 的地理位置一致。

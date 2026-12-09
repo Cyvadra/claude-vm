@@ -34,6 +34,26 @@ fi
 
 systemctl enable --now libvirtd
 
+# sudo 預設 env_reset 會剝離 proxy 變數與 CLAUDE_VM_INIT_TIMEOUT；render 需要從
+# 「啟動 claude-vm 的 shell」取代理來產生首次開機設定，等待逾時也需要可覆寫。
+# 檔名不能含 '.'，否則 sudoers.d 會忽略。
+SUDOERS_DROPIN=/etc/sudoers.d/claude-vm-proxy
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+# 只對 claude-vm 本身生效（Defaults!cmnd），不影響宿主其他 sudo 命令。
+CLAUDE_VM_BIN="$(realpath "$(dirname "${BASH_SOURCE[0]}")/../bin/claude-vm")"
+[[ $CLAUDE_VM_BIN =~ ^/[A-Za-z0-9_./-]+$ ]] \
+  || { echo "ERROR: claude-vm 路徑含 sudoers 不支援的字元：$CLAUDE_VM_BIN" >&2; exit 1; }
+cat >"$tmp" <<EOF
+# Installed by claude-vm. Preserve proxy variables across sudo for claude-vm
+# only, so the renderer can build the first-boot init gateway from the shell.
+Defaults!$CLAUDE_VM_BIN env_keep += "http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY CLAUDE_VM_INIT_TIMEOUT CLAUDE_VM_INIT_DIRECT"
+EOF
+chmod 0440 "$tmp"
+visudo -cf "$tmp" >/dev/null
+install -m 0440 -o root -g root "$tmp" "$SUDOERS_DROPIN"
+echo "sudoers: 已安裝 $SUDOERS_DROPIN（僅 $CLAUDE_VM_BIN 保留 proxy 與 timeout 環境變數）"
+
 echo "--- 版本確認 ---"
 virsh --version
 qemu-system-x86_64 --version | head -1

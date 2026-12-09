@@ -6,7 +6,9 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 export FIXTURES="$TMP" PYTHON="$(command -v python3)"
 export REAL_CURL="$(command -v curl)"
+python3 -I "$ROOT/tests/init_proxy_render.py"
 sed -n '/^ipv4_normalize() {/,/^# ── audit /{ /^# ── audit /d; p; }' "$ROOT/bin/claude-vm" > "$TMP/functions"
+sed -n '/^# ── 首次開機狀態與網關切換/,/^# ── init /{ /^# ── init /d; p; }' "$ROOT/bin/claude-vm" > "$TMP/init-functions"
 python3 -I - "$TMP" <<'PY'
 import json, pathlib, sys, copy
 p = pathlib.Path(sys.argv[1])
@@ -123,6 +125,69 @@ check() {
   fi
   passed=$((passed+1)); echo "PASS: $label"
 }
+
+# ── first-boot state machine ────────────────────────────────────────
+cat > "$TMP/init-mocks" <<'SH'
+virsh() {
+  [[ ${DOMSTATE:-absent} == running ]] || return 1
+  echo running
+}
+vm_ssh() {
+  shift
+  case "$*" in
+    *cloud-init\ status*)
+      printf '%s\n' "${CI_STATUS:-status: done}";;
+    *'sudo -n bash -s'*)
+      printf 'clear\n' >> "$FIXTURES/clear-calls";;
+    'getent passwd'*)
+      [[ ${SSH_FAIL:-0} == 0 ]] || return 255
+      printf 'claude:x:1000:1000::/home/claude:%s\n' "${LOGIN_SHELL:-/usr/bin/zsh}";;
+    "test -x '"*)
+      [[ ${SHELL_MISSING:-0} == 0 && $* != *nonexistent* ]];;
+    'sudo -n true')
+      [[ ${SUDO_FAIL:-0} == 0 ]];;
+    'command -v claude && claude --version >/dev/null')
+      [[ ${CLAUDE_MISSING:-0} == 0 ]] || return 1
+      echo /usr/local/bin/claude;;
+    'test -f /var/lib/claude-vm/provisioned')
+      [[ ${PROVISIONED:-1} == 1 ]];;
+    *) return 1;;
+  esac
+}
+systemctl() {
+  case "$*" in
+    enable*) return 0;;
+    is-active*) [[ ${GW_ACTIVE:-0} == 1 ]];;
+    restart*)
+      printf '%s\n' "$*" >> "$FIXTURES/restart-calls"
+      [[ ${RESTART_FAIL:-0} == 0 ]];;
+    --no-pager*) return 0;;
+    *) return 0;;
+  esac
+}
+cmp() { return "${CMP_STATUS:-1}"; }
+gateway_config_same() { return "${CMP_STATUS:-1}"; }
+install_gateway_config() { :; }
+load_vm() { VM_IP=10.66.0.10; }
+vm_ip() { echo 10.66.0.10; }
+SH
+
+init_passed=0
+check_init() {
+  local label="$1" expected="$2" pattern="$3" code="$4" status=0
+  bash -c 'set -euo pipefail
+    OUT="$FIXTURES/state/rendered"; INIT_DIR="$FIXTURES/state/initialized"; PENDING_DIR="$FIXTURES/state/pending"
+    KEYS="$FIXTURES/keys"; GUEST_USER=claude; INIT_TIMEOUT=1
+    info() { echo "INFO: $*"; }
+    die() { echo "ERROR: $*"; exit 1; }
+    source "$FIXTURES/init-functions"
+    source "$FIXTURES/init-mocks"
+    eval "$1"' bash "$code" > "$TMP/init-output" 2>&1 || status=$?
+  if [[ $status != "$expected" ]] || ! grep -Fq -- "$pattern" "$TMP/init-output"; then
+    echo "FAIL: $label (exit=$status, expected=$expected)"; cat "$TMP/init-output"; exit 1
+  fi
+  init_passed=$((init_passed+1)); echo "PASS: $label"
+}
 check 'healthy guest / good guard' 0 '驗證通過' 'cmd_verify vm1'
 for guard in absent bridge hook verdict extra order inverted settype malformed; do
   check "guard $guard" 1 '驗證未通過' "GUARD=$guard; cmd_verify vm1"
@@ -209,4 +274,158 @@ for loader in 'load_global' 'load_vm typo'; do
   ! grep -qE 'UNSAFE_EVAL|UNEXPECTED_CONTINUATION' "$TMP/output"
 done
 check 'real loader valid then unknown' 1 '無法載入 VM 設定：typo' 'source "$FIXTURES/loaders"; do_render() { if [[ $* == "--env --only vm1" ]]; then printf "VM_IP=10.66.0.10\n"; else return 1; fi; }; load_vm vm1; load_vm typo; echo UNEXPECTED_CONTINUATION'
-echo "All $passed regression cases passed."
+check_init 'uninitialised VM uses frozen init gateway config' 0 'pending/vm1/config.init.yaml' '
+  mkdir -p "$OUT/vms/vm1/mihomo"
+  : > "$OUT/vms/vm1/mihomo/config.yaml"; : > "$OUT/vms/vm1/mihomo/config.init.yaml"
+  start_pending vm1
+  desired_gateway_src vm1'
+check_init 'later render cannot change frozen init config' 0 'frozen' '
+  mkdir -p "$OUT/vms/vm1/mihomo"; rm -f "$INIT_DIR/vm1"
+  echo proxy > "$OUT/vms/vm1/mihomo/config.init.yaml"; start_pending vm1
+  rm -f "$OUT/vms/vm1/mihomo/config.init.yaml"
+  [[ $(cat "$(desired_gateway_src vm1)") == proxy ]] && echo frozen'
+check_init 'legacy VM without pending state uses normal config' 0 '/mihomo/config.yaml' '
+  mkdir -p "$OUT/vms/vm1/mihomo"; rm -f "$INIT_DIR/vm1"; rm -rf "$PENDING_DIR/vm1"
+  : > "$OUT/vms/vm1/mihomo/config.yaml"; : > "$OUT/vms/vm1/mihomo/config.init.yaml"
+  desired_gateway_src vm1'
+check_init 'legacy VM is adopted as initialised' 0 'adopted' '
+  rm -f "$INIT_DIR/vm1"; rm -rf "$PENDING_DIR/vm1"
+  adopt_legacy vm1; vm_initialized vm1 && echo adopted'
+check_init 'pending VM is not adopted' 0 'not-adopted' '
+  rm -f "$INIT_DIR/vm1"; mkdir -p "$PENDING_DIR/vm1"
+  adopt_legacy vm1 || echo not-adopted'
+check_init 'legacy VM passes readiness without provisioned file' 0 'ready' '
+  rm -f "$INIT_DIR/vm1"; rm -rf "$PENDING_DIR/vm1"; PROVISIONED=0
+  guest_ready vm1 && echo ready'
+check_init 'new disk clears stale initialised marker' 0 'cleared' '
+  mkdir -p "$INIT_DIR"; : > "$INIT_DIR/vm1"; start_pending vm1
+  vm_initialized vm1 || echo cleared'
+check_init 'cloud-init not run is pending, not terminal' 0 'pending' \
+  'CI_STATUS="status: not run"; cloud_init_state vm1'
+check_init 'mark_initialized drops pending state' 0 'gone' '
+  mkdir -p "$PENDING_DIR/vm1"; mark_initialized vm1
+  [[ ! -e "$PENDING_DIR/vm1" ]] && echo gone'
+check_init 'initialised VM uses normal gateway config' 0 '/mihomo/config.yaml' '
+  mkdir -p "$OUT/vms/vm1/mihomo" "$INIT_DIR"
+  : > "$OUT/vms/vm1/mihomo/config.yaml"; : > "$OUT/vms/vm1/mihomo/config.init.yaml"
+  mark_initialized vm1
+  desired_gateway_src vm1'
+check_init 'cloud-init done state' 0 'done' 'CI_STATUS="status: done"; cloud_init_state vm1'
+check_init 'cloud-init extended status is ignored' 0 'running' \
+  'CI_STATUS=$(printf "status: running\nextended_status: 0.4/1"); cloud_init_state vm1'
+check_init 'cloud-init disabled is terminal' 0 'terminal' \
+  'CI_STATUS="status: disabled"; cloud_init_state vm1'
+check_init 'cloud-init probe failure is unknown' 0 'unknown' \
+  'vm_ssh() { return 1; }; cloud_init_state vm1'
+check_init 'cloud-init error is parsed despite non-zero exit' 0 'error' \
+  'vm_ssh() { printf "status: error\n"; return 1; }; cloud_init_state vm1'
+check_init 'cloud-init running is parsed despite exit 2' 0 'running' \
+  'vm_ssh() { printf "status: running\n"; return 2; }; cloud_init_state vm1'
+check_init 'wait finishes on done' 0 'done-wait' \
+  'DOMSTATE=running; sleep() { :; }; cloud_init_state() { echo done; }; wait_cloud_init vm1 5 && echo done-wait'
+check_init 'wait aborts on cloud-init error' 0 'error-wait:2' \
+  'DOMSTATE=running; sleep() { :; }; cloud_init_state() { echo error; }; wait_cloud_init vm1 5 || echo "error-wait:$?"'
+check_init 'wait times out' 0 'timeout-wait' \
+  'DOMSTATE=running; cloud_init_state() { echo running; }; wait_cloud_init vm1 0 || echo timeout-wait'
+check_init 'wait aborts when domain is not running' 0 'not-running:3' \
+  'sleep() { :; }; cloud_init_state() { echo running; }; wait_cloud_init vm1 5 || echo "not-running:$?"'
+check_init 'unchanged active gateway is not restarted' 0 'no-restart' '
+  mkdir -p "$OUT/vms/vm1/mihomo"; : > "$OUT/vms/vm1/mihomo/config.yaml"
+  CMP_STATUS=0 GW_ACTIVE=1; : > "$FIXTURES/restart-calls"
+  ensure_gateway_instance vm1 "$OUT/vms/vm1/mihomo/config.yaml"
+  [[ ! -s "$FIXTURES/restart-calls" ]] && echo no-restart'
+check_init 'changed gateway is restarted' 0 'restarted' '
+  mkdir -p "$OUT/vms/vm1/mihomo"; : > "$OUT/vms/vm1/mihomo/config.yaml"
+  CMP_STATUS=1 GW_ACTIVE=1; : > "$FIXTURES/restart-calls"
+  ensure_gateway_instance vm1 "$OUT/vms/vm1/mihomo/config.yaml"
+  grep -q "restart approx-gateway@vm1.service" "$FIXTURES/restart-calls" && echo restarted'
+check_init 'inactive gateway is restarted even if identical' 0 'restarted' '
+  mkdir -p "$OUT/vms/vm1/mihomo"; : > "$OUT/vms/vm1/mihomo/config.yaml"
+  CMP_STATUS=0 GW_ACTIVE=0; : > "$FIXTURES/restart-calls"
+  ensure_gateway_instance vm1 "$OUT/vms/vm1/mihomo/config.yaml"
+  grep -q restart "$FIXTURES/restart-calls" && echo restarted'
+check_init 'gateway restart failure returns non-zero' 0 'failed' '
+  mkdir -p "$OUT/vms/vm1/mihomo"; : > "$OUT/vms/vm1/mihomo/config.yaml"
+  CMP_STATUS=1 RESTART_FAIL=1
+  ensure_gateway_instance vm1 "$OUT/vms/vm1/mihomo/config.yaml" || echo failed'
+check_init 'finalize order: install normal, mark, clear' 0 'normal,mark,clear' '
+  mkdir -p "$OUT/vms/vm1/mihomo"; : > "$OUT/vms/vm1/mihomo/config.yaml"
+  : > "$FIXTURES/order"
+  ensure_gateway_instance() { printf "normal," >> "$FIXTURES/order"; [[ $2 == */mihomo/config.yaml ]]; }
+  mark_initialized() { printf "mark," >> "$FIXTURES/order"; }
+  clear_init_warning() { printf "clear" >> "$FIXTURES/order"; }
+  finalize_vm vm1
+  cat "$FIXTURES/order"'
+check_init 'gateway switch failure leaves marker absent' 0 'no-marker' '
+  rm -f "$INIT_DIR/vm1"; mkdir -p "$PENDING_DIR/vm1"
+  mkdir -p "$OUT/vms/vm1/mihomo"; : > "$OUT/vms/vm1/mihomo/config.yaml"
+  ensure_gateway_instance() { return 1; }
+  if finalize_vm vm1; then echo unexpected; exit 1; fi
+  vm_initialized vm1 || echo no-marker'
+check_init 'warning clear failure still marks ready' 0 'marked' '
+  mkdir -p "$OUT/vms/vm1/mihomo"; : > "$OUT/vms/vm1/mihomo/config.yaml"
+  ensure_gateway_instance() { return 0; }
+  clear_init_warning() { return 1; }
+  finalize_vm vm1
+  vm_initialized vm1 && echo marked'
+check_init 'gateway finalises running VM with finished cloud-init' 0 'gateway-finalised' '
+  rm -f "$INIT_DIR/vm1"; mkdir -p "$PENDING_DIR/vm1"; DOMSTATE=running; CI_STATUS="status: done"
+  finalize_vm() { echo gateway-finalised; }
+  maybe_finalize_running vm1 && echo handled'
+check_init 'gateway leaves running unfinished VM on init config' 0 'left-alone' '
+  rm -f "$INIT_DIR/vm1"; mkdir -p "$PENDING_DIR/vm1"; DOMSTATE=running; CI_STATUS="status: running"
+  finalize_vm() { echo UNEXPECTED; exit 99; }
+  maybe_finalize_running vm1 || echo left-alone'
+check_init 'gateway leaves stopped VM on init config' 0 'left-alone' '
+  rm -f "$INIT_DIR/vm1"; mkdir -p "$PENDING_DIR/vm1"; DOMSTATE=absent; CI_STATUS="status: done"
+  finalize_vm() { echo UNEXPECTED; exit 99; }
+  maybe_finalize_running vm1 || echo left-alone'
+check_init 'running VM with finished cloud-init is finalised before start' 0 'finalised' '
+  rm -f "$INIT_DIR/vm1"; mkdir -p "$PENDING_DIR/vm1"
+  VM_NAME=vm1; DOMSTATE=running; CI_STATUS="status: done"
+  ensure_gateway_instance() { :; }
+  finalize_vm() { echo finalised; }
+  prepare_vm_gateway vm1'
+check_init 'healthy guest is ready' 0 'ready' '
+  rm -f "$INIT_DIR/vm1"; mkdir -p "$PENDING_DIR/vm1"; guest_ready vm1 && echo ready'
+check_init 'SSH failure blocks readiness' 1 'SSH 不可用' 'SSH_FAIL=1; guest_ready vm1'
+check_init 'missing configured shell blocks readiness' 1 '登入 shell 不存在或不可執行' \
+  'LOGIN_SHELL=/nonexistent/zsh; guest_ready vm1'
+check_init 'shell path outside allowlist blocks readiness' 1 '登入 shell 不存在或不可執行' \
+  'LOGIN_SHELL="/bin/bash;id"; guest_ready vm1'
+check_init 'missing sudo blocks readiness' 1 '免密 sudo 不可用' 'SUDO_FAIL=1; guest_ready vm1'
+check_init 'missing claude blocks readiness' 1 '找不到可執行的 claude' \
+  'CLAUDE_MISSING=1; guest_ready vm1'
+check_init 'missing provisioning marker blocks readiness' 1 '缺少客體佈建完成標記' \
+  'rm -f "$INIT_DIR/vm1"; mkdir -p "$PENDING_DIR/vm1"; PROVISIONED=0; guest_ready vm1'
+check_init 'initialised guest skips provisioning marker' 0 'ready' '
+  mkdir -p "$INIT_DIR"; : > "$INIT_DIR/vm1"
+  PROVISIONED=0; guest_ready vm1 && echo ready'
+check_init 'cloud-init done with unhealthy guest does not finalize' 0 'blocked' '
+  rm -f "$INIT_DIR/vm1"; mkdir -p "$PENDING_DIR/vm1"
+  mkdir -p "$OUT/vms/vm1/mihomo"; : > "$OUT/vms/vm1/mihomo/config.yaml"
+  : > "$FIXTURES/order"
+  ensure_gateway_instance() { printf "normal," >> "$FIXTURES/order"; }
+  mark_initialized() { printf "mark," >> "$FIXTURES/order"; }
+  clear_init_warning() { printf "clear" >> "$FIXTURES/order"; }
+  SHELL_MISSING=1
+  if finalize_vm vm1; then echo UNEXPECTED; exit 1; fi
+  [[ ! -s "$FIXTURES/order" ]] && echo blocked'
+check_init 'initialised guest still needs readiness' 0 'blocked' '
+  rm -f "$INIT_DIR/vm1"; mkdir -p "$PENDING_DIR/vm1"; mkdir -p "$INIT_DIR"; : > "$INIT_DIR/vm1"
+  mkdir -p "$OUT/vms/vm1/mihomo"; : > "$OUT/vms/vm1/mihomo/config.yaml"
+  : > "$FIXTURES/order"
+  ensure_gateway_instance() { printf "normal," >> "$FIXTURES/order"; }
+  CLAUDE_MISSING=1
+  if finalize_vm vm1; then echo UNEXPECTED; exit 1; fi
+  [[ ! -s "$FIXTURES/order" ]] && echo blocked'
+check_init 'timeout diagnostics name the management key' 0 'known_hosts' '
+  vm_ssh() { return 1; }; report_init_timeout vm1'
+check_init 'timeout distinguishes running cloud-init' 0 '仍在執行' '
+  CI_STATUS="status: running"; report_init_timeout vm1'
+check_init 'purge removes the initialised marker' 0 'removed' '
+  mkdir -p "$INIT_DIR"; : > "$INIT_DIR/vm1"
+  remove_initialized_marker vm1
+  [[ ! -e "$INIT_DIR/vm1" ]] && echo removed'
+
+echo "All $passed regression cases and $init_passed init-state cases passed."

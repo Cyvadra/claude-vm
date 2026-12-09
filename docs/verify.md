@@ -40,6 +40,40 @@ sudo bin/claude-vm vm claude-vm-2
 sudo virsh console claude-vm            # Ctrl+] 離開
 ```
 
+首次開機（cloud-init 尚未 `done`）要確認三件事：
+
+```bash
+# 1. 網關當下用的是啟動 shell 的代理（或 `--direct-init` 直連），不是 config.yaml 的上游
+sudo grep -E 'server:|port:|type:' /etc/approx-gateway/claude-vm/config.yaml
+sudo grep -E 'server:|port:|type:' .state/rendered/vms/claude-vm/mihomo/config.init.yaml
+
+# 2. 登入前後都看得到警告
+sudo virsh console claude-vm            # 登入前 /etc/issue、登入後 motd
+ssh -i .state/keys/claude-vm ... claude@10.66.0.107 'cat /var/lib/claude-vm/initializing'
+
+# 3. 宿主狀態是 init
+bin/claude-vm ls        # READY=init
+bin/claude-vm status    # phase=init(proxy) 或 init(direct)
+```
+
+**通過標準**：`claude-vm vm` 在 cloud-init `done` **且客體就緒檢查通過**後自動切回
+`.state/rendered/vms/<name>/mihomo/config.yaml` 的上游，`.state/initialized/<name>`
+出現，重新登入不再有警告、`ls` 顯示 `ready`。就緒檢查包含管理 SSH、登入 shell、
+免密 sudo、非互動 PATH 下的 `claude`，以及客體 `/var/lib/claude-vm/provisioned`；
+`cloud-init done` 本身不構成通過條件。`finalize` 失敗或逾時時，初始化設定與警告都會
+保留，不會留下「看起來可用、實際仍走啟動代理」的狀態。
+
+雲端鏡像常見的兩種假完成：套件下載因 DNS 逾時失敗，cloud-init 仍把 lifecycle
+標成 `done`；或登入 shell 指向未安裝的 zsh，sshd 直接拒絕所有登入。此時等待會區分
+「cloud-init 仍在執行」與「SSH 查不到狀態」。修復順序是：正常關機 → 確認 shut off
+→ 離線只把該使用者的 `/etc/passwd` shell 改回 `/bin/bash` → 開機 → 以專用金鑰診斷
+網路與套件 → 補裝必要項目 → 重跑 `claude-vm finalize <name>`。不要在運行中的磁碟上
+離線寫入，也不要靠 `finalize --force` 掩蓋安裝失敗。
+
+若 shell 沒有 proxy，不應產生 `config.init.yaml`，網關直接用 `config.yaml` 的上游。
+只有 `up --direct-init` 時 `config.init.yaml` 才是 `MATCH,DIRECT` 且沒有 `proxies`，
+宿主終端會提示直連。
+
 **通過標準**：每台 `claude --version` 有輸出。這代表 apt 與安裝器都成功穿透代理。
 另在客體內確認時區與該台設定一致：
 
@@ -128,8 +162,10 @@ bash -n bin/claude-vm
 bash tests/verify.sh
 python3 -I tests/nft_render.py
 python3 -I tests/toolchain_render.py
+python3 -I tests/init_proxy_render.py
 ```
 
 測試使用實際函式與模擬的 SSH、curl、nft 等依賴，不連網、不變更服務、防火牆或 VM。涵蓋真實 loader 的失敗與部分輸出、未知目標、單次 nft 讀取與權限診斷，以及 table 100 路由缺失／格式／類型／介面錯誤。
 `nft_render.py` 使用合成設定檢查渲染後的 DNAT 豁免、DNS priority 與 per-VM TPROXY 順序；這是結構與條件測試，不代表已在核心或部署環境實測 UDP 封包路徑。
 `toolchain_render.py` 使用暫存目錄檢查宿主 Go bin 偵測順序、唯讀掛載注入、fstab/domain 輸出與 `guest.go_tools: none` 的關閉行為；不執行宿主工具，也不變更掛載。
+`init_proxy_render.py` 檢查首次開機代理的選擇順序、大小寫、無 scheme、無效值 fallback、帳密 redact，以及 proxy／direct／same 三種 init 設定的內容與 0600 權限；`verify.sh` 另有 marker／網關切換／等待狀態的回歸案例。

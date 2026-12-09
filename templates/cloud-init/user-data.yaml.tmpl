@@ -23,6 +23,10 @@ users:
     # cloud-init 寫入前就生效，甚至會直接改到宿主的 authorized_keys。
     # 改寫到 /etc/ssh/authorized_keys.d/，由 sshd drop-in 納入（見 write_files）。
 
+# bootcmd 早於 write_files：先保存發行版的 /etc/issue*，宿主清除警告時還原。
+bootcmd:
+  - [bash, -c, "install -d -m 0755 /var/lib/claude-vm; for f in issue issue.net; do [ -e /var/lib/claude-vm/$f.orig ] || cp -a /etc/$f /var/lib/claude-vm/$f.orig 2>/dev/null || true; done"]
+
 ssh_pwauth: false
 disable_root: true
 
@@ -72,6 +76,47 @@ write_files:
     content: |
       # 由 claude-vm 產生。管理金鑰不放在 ~/.ssh，避免被共用掛載覆蓋。
       AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys.d/%u
+
+  # 首次開機期間的可見警告。清除由宿主在切回設定上游後執行，不是 cloud-init：
+  # 若宿主等待逾時／中斷，cloud-init 仍會完成，提前移除警告會留下
+  # 「看起來可用、實際仍走啟動代理」的狀態。
+  - path: /etc/issue
+    permissions: '0644'
+    content: |
+      claude-vm: INITIALIZATION IN PROGRESS - DO NOT USE THIS VM YET
+      claude-vm: 初始化進行中，請勿使用此 VM
+      cloud-init is still provisioning this guest.
+
+  - path: /etc/issue.net
+    permissions: '0644'
+    content: |
+      claude-vm: INITIALIZATION IN PROGRESS - DO NOT USE THIS VM YET
+      claude-vm: 初始化進行中，請勿使用此 VM
+      cloud-init is still provisioning this guest. This warning is removed
+      automatically after the gateway switches to the configured upstream.
+
+  # 00- 早於 50-cloud-init.conf；sshd 多數關鍵字先出現者勝，Banner 由此檔決定。
+  - path: /etc/ssh/sshd_config.d/00-claude-vm-init-banner.conf
+    permissions: '0644'
+    content: |
+      Banner /etc/issue.net
+
+  # motd 腳本以此檔案為唯一開關；宿主 finalize 時刪除。
+  - path: /var/lib/claude-vm/initializing
+    permissions: '0644'
+    content: |
+      cloud-init first boot; removed by the host after gateway finalization
+
+  # pam_motd 會執行 /etc/update-motd.d/* 產生 /run/motd.dynamic；
+  # SSH 與 console 登入都會看到。旗標不在時不輸出任何東西。
+  - path: /etc/update-motd.d/00-claude-vm-init
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      [ -e /var/lib/claude-vm/initializing ] || exit 0
+      echo "claude-vm: INITIALIZATION IN PROGRESS - DO NOT USE THIS VM YET"
+      echo "claude-vm: 初始化進行中，請勿使用此 VM"
+      echo "Progress: cloud-init status --long; sudo tail -f /var/log/cloud-init-output.log"
 
   - path: /etc/fstab
     append: true
@@ -161,6 +206,68 @@ write_files:
       install -d -o @@GUEST_USER@@ -g @@GUEST_USER@@ -m 0700 "$SSH_DIR"
       sudo -u @@GUEST_USER@@ -H ssh-keygen -t ed25519 -N '' \
         -C '@@SSH_KEY_COMMENT@@' -f "$K"
+
+  # 必要佈建。cloud-init 的 runcmd 不會因為前一項失敗而中止，且 `curl | bash`
+  # 在沒有 pipefail 時會把下載失敗當成成功；這裡用 fail-fast 腳本收斂，
+  # 成功後才寫標記，宿主 finalize 前會檢查這個標記。
+  - path: /etc/claude-vm/provision-required.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+
+      fail() { echo "claude-vm 佈建失敗：$*" >&2; exit 1; }
+
+      # docker 是宣告過的套件；群組缺失代表安裝失敗，不可吞掉。
+      getent group docker >/dev/null || fail "docker 群組不存在（docker.io 未安裝）"
+      usermod -aG docker @@GUEST_USER@@
+
+      # Claude Code 原生安裝（自帶執行期，不需 Node.js）。
+      # 先放好 settings.json，讓第一次啟動就生效。
+      install -d -o @@GUEST_USER@@ -g @@GUEST_USER@@ -m 0700 /home/@@GUEST_USER@@/.claude
+      install -o @@GUEST_USER@@ -g @@GUEST_USER@@ -m 0644 \
+        /etc/claude-vm/claude-settings.json /home/@@GUEST_USER@@/.claude/settings.json
+
+      # 先下載再執行：下載失敗必須直接中止，不能變成執行空腳本。
+      installer="$(mktemp)"
+      trap 'rm -f "$installer"' EXIT
+      curl -fsSL --connect-timeout 10 --max-time 120 -o "$installer" https://claude.ai/install.sh
+      chown @@GUEST_USER@@:@@GUEST_USER@@ "$installer"
+      sudo -u @@GUEST_USER@@ -H bash "$installer"
+      rm -f "$installer"; trap - EXIT
+
+      claude_bin=/home/@@GUEST_USER@@/.local/bin/claude
+      [[ -x $claude_bin ]] || fail "Claude Code 未安裝：$claude_bin"
+      sudo -u @@GUEST_USER@@ -H env PATH=/usr/local/bin:/usr/bin:/bin \
+        "$claude_bin" --version >/dev/null || fail "claude --version 執行失敗"
+
+      # 非登入 shell（ssh host cmd、腳本）不會載入 profile.d，用 /usr/local/bin
+      # 的符號連結讓 claude 在任何 PATH 下都能用。指向 ~/.local/bin/claude 這個
+      # 符號連結；原生安裝器自動更新時只會重指內層，外層不必跟著改。
+      ln -sfn "$claude_bin" /usr/local/bin/claude
+      command -v claude >/dev/null || fail "PATH 中找不到 claude"
+
+      # 登入 shell 留到最後：目標不存在就保留 bash，絕不能讓 sshd 拒絕登入。
+      shell='@@GUEST_SHELL@@'
+      if [[ $shell != /bin/bash ]]; then
+        if [[ $shell == /* && -x $shell ]] && grep -qxF "$shell" /etc/shells; then
+          usermod -s "$shell" @@GUEST_USER@@
+          # zsh 在互動登入且家目錄沒有 startup 檔時會執行 zsh-newuser-install
+          # 精靈。建立最小 ~/.zshrc 即可跳過；已存在則不覆寫使用者設定。
+          zshrc=/home/@@GUEST_USER@@/.zshrc
+          if [[ ! -e $zshrc ]]; then
+            printf '%s\n' \
+              '# 由 claude-vm 建立：存在即可，避免 zsh 首次互動登入執行 zsh-newuser-install。' \
+              >"$zshrc"
+            chown @@GUEST_USER@@:@@GUEST_USER@@ "$zshrc"
+          fi
+        else
+          fail "登入 shell 不存在或未列入 /etc/shells：$shell（保留 /bin/bash）"
+        fi
+      fi
+
+      install -d -m 0755 /var/lib/claude-vm
+      date -u '+%Y-%m-%dT%H:%M:%SZ' >/var/lib/claude-vm/provisioned
 
   # 宿主 Go 工具目錄是唯讀 virtiofs。非登入 shell（ssh host cmd、腳本、
   # Claude Code 的 Bash 工具）不讀 profile.d，因此把工具連結到 /usr/local/bin；
@@ -262,8 +369,9 @@ write_files:
 
 runcmd:
   # sshd 若在 write_files 之前就啟動，讀不到上面新增的 drop-in；
-  # 這裡補一次重啟，讓 /etc/ssh/authorized_keys.d 的管理金鑰生效。
-  - [bash, -c, "systemctl try-reload-or-restart ssh || true"]
+  # 這裡補一次重啟，讓 /etc/ssh/authorized_keys.d 的管理金鑰與 Banner 生效。
+  # 先驗證設定；Banner 檔若被誤刪，移除 drop-in 以免 sshd 重啟失敗。
+  - [bash, -c, "sshd -t 2>/dev/null || rm -f /etc/ssh/sshd_config.d/00-claude-vm-init-banner.conf; systemctl try-reload-or-restart ssh || true"]
   - [bash, -c, "@@MOUNT_MKDIR@@"]
   # 只 chown 客體自己的檔案：掛載點本身與其內容屬於宿主（~/.ssh、~/workspace…），
   # 不可在這裡被 chown（否則會改到宿主檔案）。
@@ -292,9 +400,6 @@ runcmd:
   - [bash, -c, "install -d -o @@GUEST_USER@@ -g @@GUEST_USER@@ /home/@@GUEST_USER@@/.config/go"]
   - [bash, -c, "install -o @@GUEST_USER@@ -g @@GUEST_USER@@ -m 0644 /etc/claude-vm/go-env /home/@@GUEST_USER@@/.config/go/env"]
 
-  # docker：讓使用者免 sudo
-  - [bash, -c, "usermod -aG docker @@GUEST_USER@@ || true"]
-
   # kubectl：直接取官方二進位（失敗不中斷整段佈建）
   - |
     curl -fsSL --connect-timeout 10 --max-time 180 -o /usr/local/bin/kubectl \
@@ -312,20 +417,9 @@ runcmd:
         || echo "miniconda 安裝失敗，稍後可手動補"
     fi
 
-  # Claude Code 原生安裝（自帶執行期，不需 Node.js）
-  # 先把 settings.json 放好，讓第一次啟動就生效。
-  - [bash, -c, "install -d -o @@GUEST_USER@@ -g @@GUEST_USER@@ -m 0700 /home/@@GUEST_USER@@/.claude"]
-  - [bash, -c, "install -o @@GUEST_USER@@ -g @@GUEST_USER@@ -m 0644 /etc/claude-vm/claude-settings.json /home/@@GUEST_USER@@/.claude/settings.json"]
-  - sudo -u @@GUEST_USER@@ -H bash -lc 'curl -fsSL --connect-timeout 10 --max-time 120 https://claude.ai/install.sh | bash'
+  # 必要佈建（docker 群組、Claude Code、登入 shell）集中在 fail-fast 腳本裡。
+  # runcmd 的每一項都是獨立執行，失敗不會阻止後面的項目；放在這裡才能讓
+  # 失敗一路傳到腳本結尾，並且只在全部成功時寫 provisioning 標記。
+  - [bash, /etc/claude-vm/provision-required.sh]
 
-  - sudo -u @@GUEST_USER@@ -H bash -lc 'claude --version'
-
-  # 套件已安裝完，這時才能安全地切換登入 shell（見 users 區塊的說明）。
-  - [usermod, -s, "@@GUEST_SHELL@@", "@@GUEST_USER@@"]
-
-  # 非登入 shell（ssh host cmd、腳本）不會載入 profile.d，用 /usr/local/bin 的
-  # 符號連結讓 claude 在任何 PATH 下都能用。指向 ~/.local/bin/claude 這個
-  # 符號連結；原生安裝器自動更新時只會重指內層，外層不必跟著改。
-  - [ln, -sf, /home/@@GUEST_USER@@/.local/bin/claude, /usr/local/bin/claude]
-
-final_message: "claude-vm ready after $UPTIME seconds"
+final_message: "cloud-init finished after $UPTIME seconds; host readiness verification pending"

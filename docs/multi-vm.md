@@ -202,16 +202,29 @@ ls                      列出 VM：名稱、狀態、IP、上游、出口 IP
 image [name|--all]
 network                 （全域，不變）
 gateway [name|--all]    安裝並啟動 per-VM 網關實例
-vm [name] [--redefine]
-up [name|--all]
-status [name]
-start|console <name>
+vm [name] [--redefine] [--no-wait]
+                        首次開機用啟動 shell 的代理（無代理時用設定上游），完成後切回設定上游
+up [name|--all] [--no-wait]
+                        先全部開機，再同時等待各台 cloud-init
+status [name]           phase=ready/init
+start [name] [--no-wait]
+console [name]
 stop <name|pattern...|all|--all>
 sshkey <name>           印出該台客體產生的 SSH 公鑰
-destroy <name> [--purge]  只拆該台 domain 與網關實例
+finalize <name...> [--force]
+                        手動切回設定上游並清警告（cloud-init 失敗後的逃生口）
+destroy <name> [--purge]  只拆該台 domain 與網關實例；--purge 也刪 marker 與磁碟
 teardown                拆除全域層（網路、nft、策略路由）
 verify [name...]        含跨 VM 出口 IP 與 machineID 差異檢查
 ```
+
+每台 VM 的首次開機獨立判定（D20）：`render` 時依啟動 shell 的 proxy 產生該台的
+`config.init.yaml`（無代理時不產生；`--direct-init` 才產生直連版），`image` 建立新磁碟時
+凍結到 `.state/pending/<name>/`；pending 存在且宿主 marker `.state/initialized/<name>`
+不存在時 `vm`／`start` 會安裝凍結的 init 設定並在登入畫面顯示警告，cloud-init `done` 且客體就緒
+檢查（SSH、登入 shell、免密 sudo、`claude`、佈建標記）通過後才切回
+`vms[].upstream`。`up --all` 不會因為等待而序列化開機：所有 VM 先平行開機，
+再由宿主同時輪詢；逾時或失敗只影響該台。
 
 **向下相容**：只有一台 VM 時 `<name>` 可省略。
 
@@ -233,7 +246,8 @@ verify [name...]        含跨 VM 出口 IP 與 machineID 差異檢查
     systemd/approx-gateway@.service
   vms/<name>/
     domain.xml
-    mihomo/config.yaml         該台的網關設定（上游、埠、data dir）
+    mihomo/config.yaml         該台的網關設定（穩定狀態上游、埠、data dir）
+    mihomo/config.init.yaml    首次開機用（shell 代理或直連；與正常上游相同時不產生）
     cloud-init/user-data.yaml
     cloud-init/meta-data
 ```

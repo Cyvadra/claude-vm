@@ -301,6 +301,11 @@ iifname "<bridge>" ip saddr != @vm_src drop
 `/etc/zsh/zprofile` 與 `/usr/local/bin/claude` 連結，或重建；`~/.zprofile` 也可
 臨時補救，但只影響單一使用者。
 
+**補充（2026-12-09）**：zsh 在互動登入且家目錄沒有任何 startup 檔時，會執行
+`zsh-newuser-install` 精靈。這是 zsh 本身的行為，`/etc/zsh/zprofile` 無法阻止。
+佈建腳本在切換到 bash 以外的 shell 時，若 `~/.zshrc` 不存在就寫入一行註解；
+已存在則不覆寫。僅建立單一檔案，仍不維護逐使用者的 shell 內容。
+
 ## D19　共用宿主 Go 工具（唯讀）與 shellcheck（2026-12-08）
 
 **背景**：VM 內只找得到 `go`。`/usr/local/go` 已共享，`profile.d` 的 PATH 也有
@@ -341,3 +346,85 @@ libvirt `<readonly/>` 需要較新的 virtiofsd，這裡不依賴它。
 **否決的替代**：掛在客體 `~/go/bin`（與 `go install` 衝突、違反 D13）；
 共享整個 `~/.local/bin`（含大量宿主專屬 Python entry-point 與絕對路徑）；
 在每台 VM 用 `go install` 重裝（每台下載、耗時、佔空間）。
+
+## D20　首次開機走啟動 shell 的代理，完成後切回設定上游（2026-12-08）
+
+**背景**：`config.yaml` 的 `gateway.upstream`／`vms[].upstream` 是**穩定狀態**的出口。
+但首次開機的 cloud-init 要 apt 更新、下載 Claude Code，使用者要求這段期間改用
+「執行 `bin/claude-vm` 的宿主 shell」的 `all_proxy`／`https_proxy`／`http_proxy`，
+因為設定檔裡的節點可能還沒準備好、或不是當下可用的出口。完成後再切回設定上游。
+
+**選擇**：
+
+1. **三種首次開機模式**，在 `render` 時決定：
+   - shell 有可用代理且與該台 `upstream` 不同 → `config.init.yaml` 指向 shell 代理，
+     規則 `MATCH,UPSTREAM`。
+   - shell 沒有可用代理（或值無效） → `config.init.yaml` 為 `MATCH,DIRECT`，
+     不設 `proxies`。**直連是明示的 fallback，不中止部署。**
+   - shell 代理與該台 `upstream` 相同 → 不產生 init 設定，直接用正常設定。
+   取值順序 `all_proxy` → `https_proxy` → `http_proxy`，同名小寫優先；沒有
+   `://` 補 `http://`；用既有的 `parse_upstream()` 驗證，無效值警告後跳過。
+   `no_proxy` 不參與：VM 只有單一上游，不是逐目的地直連。
+2. **切換靠換 per-VM mihomo 的上游**，不引入第二個代理或客體 env。客體仍然
+   完全不知道代理存在，apt／curl／安裝器不必改設定。
+3. **狀態由宿主 marker 驅動**：`.state/initialized/<name>` 只在網關成功切回
+   `config.yaml` 上游後寫入。客體另有 `/var/lib/claude-vm/initializing`。
+   `cmd_image` 建立新磁碟時寫 `.state/pending/<name>/`（清掉舊 marker、凍結當下的
+   `config.init.yaml`）；`desired_gateway_src()` 只在 pending 且無 marker 時用凍結的
+   init 設定。兩者皆無的舊版磁碟由 `adopt_legacy()` 直接標記為已初始化。
+4. **警告由宿主在切換後移除，不讓 cloud-init 自己移除**。警告掛在
+   `/etc/issue`（console 登入前）、`/etc/issue.net` + sshd `Banner`（SSH 登入前）、
+   `/etc/update-motd.d/00-claude-vm-init`（登入後，讀客體旗標）。若 cloud-init 完成
+   就自行移除，而宿主等待逾時／中斷，會留下「看起來可用、實際仍走啟動代理」的狀態。
+5. **`up`／`vm`／`start` 預設等待**（`CLAUDE_VM_INIT_TIMEOUT`，預設 1800 秒），
+   `--no-wait` 只開機。多台 `up` 先全部開機，再同時輪詢，各自獨立 deadline；
+   一台卡住不延後其他台的切換。逾時或 cloud-init error 時保留 init 設定與警告，
+   並提示用 `finalize --force` 逃生。
+6. **sudoers drop-in**：本機 `/etc/sudoers` 的 proxy `env_keep` 是註解掉的，
+   `sudo bin/claude-vm` 會在 `render.py` 執行前剝離 proxy 變數。`host/install-deps.sh`
+   安裝 `/etc/sudoers.d/claude-vm-proxy`（`0440 root:root`，先 `visudo -cf` 驗證），
+   以 `Defaults!<bin/claude-vm>` 限定只對 claude-vm 生效，只 `env_keep` proxy 變數、
+   `CLAUDE_VM_INIT_TIMEOUT` 與 `CLAUDE_VM_INIT_DIRECT`，不授予額外權限。
+7. **無 shell 代理時 fail closed**：沿用設定上游，不產生 init 設定；直連需
+   `up --direct-init`（`CLAUDE_VM_INIT_DIRECT=1`）明確選擇。副作用是 `image` 下載也會走 shell
+   代理，可用 `no_proxy` 控制。
+
+**安全性**：代理 URL 可能含 `user:pass`。所有警告與 `--check` 輸出都經
+`redact_proxy()`；不當命令列參數傳遞；憑證只存在 0600 的
+`.state/rendered/vms/<name>/mihomo/config.init.yaml`、`.state/pending/<name>/config.init.yaml` 與安裝後的
+`/etc/approx-gateway/<name>/config.yaml`（`approx-gw` 擁有）。切換後 normal 設定
+覆蓋 init，marker 阻止再次安裝 init。直連模式會在首次開機期間使用宿主真實出口，
+終端與文件都明確提示。
+
+**既有 VM／marker 遺失**：沒有 pending 狀態的磁碟（本功能之前建立）直接採用為已初始化，
+不會切到 init 設定，也不要求客體佈建標記。pending 中的 VM 若已在執行且 `cloud-init`
+為 `done` 就補 finalize；停止中的會安裝凍結的 init 設定再開機，完成後切回。手動 `virsh start`
+不經工具，警告與 init 設定會保留——這是刻意的 fail-safe。
+
+**否決的替代**：讓 cloud-init 依 `config.yaml` 的代理下載，完成後再切換（違反需求，
+且第一次開機就可能因節點不可用而失敗）；在客體寫 proxy env／apt.conf（只覆蓋
+會讀 env 的工具，且客體會知道代理存在）；沒有 shell 代理時中止部署（使用者明確
+選擇直連）；用 `no_proxy` 逐目的地直連（VM 是單一上游，無法表達）。
+
+## D21　就緒由客體健康檢查決定，不由 cloud-init 狀態決定（2026-12-09）
+
+**問題**：一次首次開機中，DNS 解析逾時導致套件與 Claude Code 安裝失敗，cloud-init
+仍把 lifecycle 標成 `done`；runcmd 的 `curl | bash` 在沒有 `pipefail` 時把下載失敗
+當成執行空腳本，後續的無條件 `usermod -s /usr/bin/zsh` 又把登入 shell 指到未安裝的
+zsh，sshd 直接拒絕所有登入。宿主只解析 `status: done`，於是標記 `ready` 的同一條路徑
+也無法再被 SSH 診斷，等待端只能顯示「仍在初始化」。
+
+**選擇**：
+1. 必要佈建（docker 群組、Claude Code 安裝與 PATH 連結、登入 shell）集中在一支
+   `set -euo pipefail` 腳本，成功後才寫 `/var/lib/claude-vm/provisioned`。下載與執行
+   分離，`curl` 失敗直接中止。kubectl、Miniconda 維持可選。
+2. 登入 shell 只在目標存在、可執行且列入 `/etc/shells` 時切換，否則保留 bash 並
+   讓佈建失敗。`guest.shell` 只接受 bash／zsh 的四個標準路徑。
+3. `finalize_vm()` 在切換上游與寫 marker 前檢查：管理 SSH、登入 shell、免密 sudo、
+   非互動 PATH 下的 `claude`，以及佈建標記（已初始化的 VM 略過標記）。所有自動與
+   手動入口共用此檢查；`--force` 只略過 cloud-init 狀態，不能略過健康檢查。
+4. 等待逾時區分 cloud-init 仍在執行與 SSH 查不到狀態，後者印出專用金鑰命令。
+
+**否決的替代**：信任 cloud-init `status`；用 `finalize --force` 當安裝修復；讓客體
+自行移除警告或宣稱 ready；把 kubectl／conda 升格為必要條件（會讓可選工具的網路
+波動擋住就緒）。

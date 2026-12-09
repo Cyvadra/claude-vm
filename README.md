@@ -52,7 +52,7 @@ VM 內任何程式（含 Claude Code）不需要知道代理存在。
 ## 快速開始
 
 ```bash
-# 1. 宿主依賴
+# 1. 宿主依賴（同時安裝 sudoers drop-in，讓 sudo 保留 proxy 變數）
 sudo ./host/install-deps.sh
 
 # 2. 設定
@@ -69,18 +69,45 @@ bin/claude-vm verify
 
 `up` 依序執行 render → image → network → gateway → vm。每一步都可單獨執行。
 
+**首次開機使用啟動 shell 的代理，而不是 `config.yaml` 的上游。** 在執行
+`sudo bin/claude-vm up` 的 shell 設定 `all_proxy`／`https_proxy`／`http_proxy`
+（小寫優先），VM 的 cloud-init 就會走這個代理；三者都沒有時走 `config.yaml` 的上游
+（fail closed），只有加 `up --direct-init` 才直連。這個選擇在 `render` 時決定，寫成 `.state/rendered/vms/<name>/mihomo/config.init.yaml`。
 首次開機 cloud-init 要下載套件並安裝 Claude Code，約 3–8 分鐘（視上游延遲）。
+
+初始化期間，客體 SSH 與 console 登入都會顯示醒目的警告，`claude-vm ls`／`status`
+顯示 `init`。`up`／`vm`／`start` 預設會等待 cloud-init 完成，然後自動把網關切回
+`config.yaml` 的上游並移除警告；多台 VM 仍會平行開機、各自等待。不想阻塞就加
+`--no-wait`，之後再執行 `sudo bin/claude-vm vm <name>`（或 `start <name>`）收尾。
+若只想切換不等待，用 `sudo bin/claude-vm finalize <name>`；cloud-init 還沒完成時
+要加 `--force`。
+
+**`cloud-init done` 不等於可用。** 切回上游、寫入 `ready` 標記前，宿主會檢查客體
+管理 SSH、登入 shell、免密 sudo、非互動 PATH 下的 `claude`，以及佈建腳本寫下的
+`/var/lib/claude-vm/provisioned` 標記。任何一項失敗都會保留初始化設定與警告並列出
+原因；`--force` 只略過 cloud-init 狀態，不會略過這些檢查。必要安裝（docker 群組、
+Claude Code）以 fail-fast 腳本執行，指定 shell 不存在時保留 bash，不會讓 sshd
+拒絕登入。等待逾時時會區分「cloud-init 仍在執行」與「SSH 查不到狀態」，後者會印出
+專用金鑰登入命令供診斷。
+
+**直連模式（`--direct-init`）會在首次開機期間使用宿主的真實出口。** 預設不會直連。
+
+首次開機設定在 `image` 建立新磁碟時凍結到 `.state/pending/<name>/`，之後的 `render`
+不會改變初始化中 VM 的上游；新磁碟也會清掉舊的 `ready` 標記。沒有 pending 狀態也
+沒有標記的既有磁碟（舊版建立）會直接採用為 `ready`，走正常上游。等待 cloud-init
+期間不持有作業鎖，`stop`／`destroy`／`finalize` 可隨時介入。
 
 ## 常用指令
 
 ```
-bin/claude-vm ls                       列出 VM、狀態、IP、上游
-bin/claude-vm status                   全域與各台狀態
+bin/claude-vm ls                       列出 VM、狀態、IP、初始化階段、上游
+bin/claude-vm status                   全域與各台狀態（phase=ready/init）
 bin/claude-vm verify [name...]         驗證（多台時會比對出口 IP 與 machineID 是否相異）
 bin/claude-vm audit [name...]          身分盤點：指紋、跨 VM 重複、宿主與掛載污染（只讀）
 bin/claude-vm reset [name] [--yes]     淨化客體身分狀態，回到「從未登入」
 bin/claude-vm sshkey [name]            印出該台客體自己產生的 SSH 公鑰
-bin/claude-vm destroy <name> [--purge] 只拆該台
+bin/claude-vm finalize <name...>       手動切回設定上游並清除登入警告（可加 --force）
+bin/claude-vm destroy <name> [--purge] 只拆該台；--purge 也刪初始化標記與磁碟
 bin/claude-vm teardown                 拆除全域層（網路、網關、nft）
 ```
 
