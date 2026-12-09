@@ -408,7 +408,11 @@ runcmd:
   # systemctl restart claude-vm-host-go-tools）。
 @@HOST_GO_RUNCMD@@
 
-  # 把 Go 環境檔放到定位並修正擁有者
+  # 把 Go 環境檔放到定位並修正擁有者。
+  # 注意：install -d 的 -o/-g 只套用在最後一層，缺漏的祖層由 mkdir 建立、
+  # 會留在 root:root。.config 若不在這裡單獨建，客體之後就無法在底下建立
+  # gcloud、gh 等設定目錄（Permission denied）。
+  - [bash, -c, "install -d -o @@GUEST_USER@@ -g @@GUEST_USER@@ /home/@@GUEST_USER@@/.config"]
   - [bash, -c, "install -d -o @@GUEST_USER@@ -g @@GUEST_USER@@ /home/@@GUEST_USER@@/.config/go"]
   - [bash, -c, "install -o @@GUEST_USER@@ -g @@GUEST_USER@@ -m 0644 /etc/claude-vm/go-env /home/@@GUEST_USER@@/.config/go/env"]
 
