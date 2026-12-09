@@ -131,6 +131,10 @@ assert "getent group docker" in tmpl
 # 先下載再執行：curl | bash 會把下載失敗當成成功執行空腳本。
 assert "install.sh | bash" not in tmpl
 assert '-o "$installer" https://claude.ai/install.sh' in tmpl
+# localfwd 的 DNAT 需要 route_localnet 才能重路由 loopback 來源的封包。
+# runcmd 只在首次開機執行，必須另外寫進 sysctl.d 才能撐過重開機。
+assert "/etc/sysctl.d/90-claude-vm-localfwd.conf" in tmpl
+assert "net.ipv4.conf.all.route_localnet = 1" in tmpl
 # 切換登入 shell 前必須確認存在且列入 /etc/shells，且不再有無條件 usermod。
 assert "[usermod, -s," not in tmpl
 assert 'grep -qxF "$shell" /etc/shells' in tmpl

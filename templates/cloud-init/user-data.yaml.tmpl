@@ -152,6 +152,16 @@ write_files:
 
   # 讓 127.0.0.1 上的宿主服務端口直通閘道。
   # 共用 ~/workspace 的設定檔寫的是 127.0.0.1，兩邊都要成立。
+  #
+  # DNAT 之後封包來源仍是 127.0.0.1，內核必須允許它重新路由到 enp9s0；
+  # 否則 ip_route_me_harder() 失敗，封包在 output 之後被丟棄（症狀是連線
+  # 逾時，看起來像「沒有服務在聽」）。這個值不能只靠 runcmd：
+  # cloud-init 的 scripts_user 是 once-per-instance，重開機後會恢復成 0。
+  - path: /etc/sysctl.d/90-claude-vm-localfwd.conf
+    permissions: '0644'
+    content: |
+      net.ipv4.conf.all.route_localnet = 1
+
   - path: /etc/claude-vm/localfwd.nft
     permissions: '0644'
     content: |
@@ -382,6 +392,8 @@ runcmd:
   - [bash, -c, "install -o @@GUEST_USER@@ -g @@GUEST_USER@@ -m 0644 /etc/claude-vm/gitconfig /home/@@GUEST_USER@@/.gitconfig"]
   - [bash, -c, "install -o @@GUEST_USER@@ -g @@GUEST_USER@@ -m 0644 /etc/claude-vm/npmrc /home/@@GUEST_USER@@/.npmrc"]
   - [bash, -c, "install -o @@GUEST_USER@@ -g @@GUEST_USER@@ -m 0644 /etc/claude-vm/condarc /home/@@GUEST_USER@@/.condarc"]
+  # 首次開機 systemd-sysctl 早於 cloud-init 執行，sysctl.d 要下次開機才生效；
+  # 這裡先補一次。之後的重開機由 /etc/sysctl.d/90-claude-vm-localfwd.conf 負責。
   - [bash, -c, "sysctl -w net.ipv4.conf.all.route_localnet=1"]
   - [systemctl, enable, --now, localfwd.service]
   - [/etc/claude-vm/gen-ssh-key.sh]

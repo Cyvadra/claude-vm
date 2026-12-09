@@ -70,6 +70,14 @@ Redis 仍只綁 `127.0.0.1`，唯一的入口是本專案的 DNAT，暴露面僅
 **不能用 `ip saddr 127.0.0.1`**——後者會連 systemd-resolved 從 loopback 發出的 DNS
 查詢一起改寫，導致所有 DNS 解析失敗（症狀：`resolvectl query` 正常但 `getent hosts` 掛住）。
 
+**必須持久化 `route_localnet`**：DNAT 之後封包來源仍是 `127.0.0.1`，內核需要
+`net.ipv4.conf.all.route_localnet=1` 才會把它重新路由到 `enp9s0`。沒設時
+`ip_route_me_harder()` 失敗，封包在 output 之後被丟棄，連線**逾時**——看起來就像
+「127.0.0.1:5432 沒有服務在聽」。此值寫在
+`/etc/sysctl.d/90-claude-vm-localfwd.conf`，由 systemd-sysctl 每次開機套用。
+不要只放在 cloud-init `runcmd`：`scripts_user` 是 once-per-instance，重開機後
+sysctl 會回到 0，VM 內所有 `127.0.0.1` 宿主服務一起失效（2026-12-09 實際踩到）。
+
 ## 增減端口
 
 只改一處：`gateway/nft/approx-gw.nft` 的 `host_svc` 集合。
