@@ -56,6 +56,15 @@ GO_ENV_KEYS = [
 # known_hosts）共用給所有 VM，才能在客體直接連既有伺服器。這讓 VM 不再是
 # 獨立的 SSH 身分，是明示的取捨；理由與代價見 docs/decisions.md D15。
 # 管理金鑰因此改放 /etc/ssh/authorized_keys.d，不依賴 ~/.ssh。
+# 精確路徑例外：DENY_MOUNTS 之下仍可共用的子目錄。只放行清單內的節點與其子孫，
+# 不放行祖先——因此 `~/.claude` 本身、`~/.claude.json`、`~/.claude/projects`
+# （逐字對話紀錄）與 `~/.claude/.credentials.json` 仍全部被擋。
+# 目的是讓自訂 skill / agent 在宿主與各 VM 之間單一來源共用，而不是共用身分。
+ALLOW_MOUNTS = [
+    "~/.claude/skills",
+    "~/.claude/agents",
+]
+
 DENY_MOUNTS = [
     "~/.claude",
     "~/.claude.json",
@@ -345,6 +354,10 @@ def init_gateway_mode(vm: dict, environ=None, warn: bool = True) -> tuple[str, s
 def check_mount_allowed(source: Path, where: str) -> None:
     home = invoking_home()
     s = source.resolve()
+    for entry in ALLOW_MOUNTS:
+        allowed = (home / entry[2:]).resolve() if entry.startswith("~/") else Path(entry).resolve()
+        if s == allowed or allowed in s.parents:
+            return
     for entry in DENY_MOUNTS:
         denied = (home / entry[2:]).resolve() if entry.startswith("~/") else Path(entry).resolve()
         if s == denied or denied in s.parents:
